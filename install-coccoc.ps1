@@ -384,6 +384,7 @@ if (!(Test-Path $prefsDir)) {
     New-Item -ItemType Directory -Path $prefsDir -Force | Out-Null
 }
 
+# Brave Shield's default filter list
 $customFilters = @(
     "https://raw.githubusercontent.com/bibicadotnet/ublock-filters/main/coc-coc-savior.txt",
     "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
