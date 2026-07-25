@@ -12,6 +12,7 @@ Mục tiêu: cố gắng làm sạch mọi thứ không cần thiết, tối ưu
 | Side Panel | Đã tắt |
 | Split View | Đã tắt |
 | Cốc Cốc Savior popup/ads​ | Đã tắt |
+| Adblock​ | Bổ sung thêm các bộ lọc từ [Brave Shield](https://github.com/bibicadotnet/uBrave) |
 | **Passwords Manager** | Đã tắt |
 | Extension Tab mới (New Tab) | Thay thế bằng trang sạch không quảng cáo |
 | Extension Google Search Clean | Thay thế tìm kiếm mặc định bằng Google |
