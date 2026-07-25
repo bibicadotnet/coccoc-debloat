@@ -376,7 +376,7 @@ if ($browserExe) {
     Write-Host "Warning: browser.exe not found in $installDir" -ForegroundColor Yellow
 }
 
-Write-Host "Disabling Cốc Cốc Savior popup/ads by built-in Adblock..." -ForegroundColor Cyan
+Write-Host "Adding custom filters to built-in Adblock..." -ForegroundColor Cyan
 $prefsDir = "$env:LOCALAPPDATA\CocCoc\Browser\User Data\Default"
 $prefsPath = Join-Path $prefsDir "Preferences"
 
@@ -384,7 +384,41 @@ if (!(Test-Path $prefsDir)) {
     New-Item -ItemType Directory -Path $prefsDir -Force | Out-Null
 }
 
-$adblockUrl = "https://raw.githubusercontent.com/bibicadotnet/ublock-filters/main/coc-coc-savior.txt"
+$customFilters = @(
+    "https://raw.githubusercontent.com/bibicadotnet/ublock-filters/main/coc-coc-savior.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2020.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2021.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2022.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2023.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2024.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2025.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2026.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-general.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/resource-abuse.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/ubo-link-shorteners.txt",
+    "https://easylist.to/easylist/easylist.txt",
+    "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-agh-online.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-unbreak.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-specific.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-social.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-unbreak.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-android-specific.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-sugarcoat.txt",
+    "https://easylist.to/easylist/easyprivacy.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-ios-specific.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-firstparty.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-firstparty-regional.txt",
+    "https://secure.fanboy.co.nz/fanboy-cookiemonster_ubo.txt",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-cookies.txt",
+    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-cookie-specific.txt",
+    "https://secure.fanboy.co.nz/fanboy-mobile-notifications.txt"
+)
+
 $defaultSubscriptions = @(
     "https://easylist-downloads.adblockplus.org/easylist.txt",
     "https://easylist-downloads.adblockplus.org/exceptionrules.txt",
@@ -414,7 +448,7 @@ if ($null -eq $prefs.filtering.configurations.adblock) {
         enabled = $true
         domains = @()
         filters = @()
-        subscriptions = $defaultSubscriptions + $adblockUrl
+        subscriptions = $defaultSubscriptions + $customFilters
     }
     $prefs.filtering.configurations | Add-Member -NotePropertyName "adblock" -NotePropertyValue $adblockObj
 } else {
@@ -424,8 +458,10 @@ if ($null -eq $prefs.filtering.configurations.adblock) {
             $subList.Add($sub)
         }
     }
-    if (-not $subList.Contains($adblockUrl)) {
-        $subList.Add($adblockUrl)
+    foreach ($filter in $customFilters) {
+        if (-not $subList.Contains($filter)) {
+            $subList.Add($filter)
+        }
     }
     $prefs.filtering.configurations.adblock.subscriptions = $subList.ToArray()
     $prefs.filtering.configurations.adblock.enabled = $true
