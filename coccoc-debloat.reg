@@ -78,9 +78,6 @@ Windows Registry Editor Version 5.00
 ; Tắt Gỡ lỗi từ xa
 "RemoteDebuggingAllowed"=dword:00000000
 
-; Tắt Hỗ trợ hồ sơ roaming
-"RoamingProfileSupportEnabled"=dword:00000000
-
 ; Tắt Quét sâu Safe Browsing
 "SafeBrowsingDeepScanningEnabled"=dword:00000000
 
@@ -198,15 +195,12 @@ Windows Registry Editor Version 5.00
 [HKEY_CURRENT_USER\SOFTWARE\Policies\CocCoc\URLAllowlist]
 "1"=".coccoc.com/search"
 
-[HKEY_CURRENT_USER\SOFTWARE\Policies\CocCoc\ExtensionInstallBlocklist]
-"1"="gfgbmghkdjckppeomloefmbphdfmokgd"
-"2"="afaljjbleihmahhpckngondmgohleljb"
-
-[HKEY_CURRENT_USER\SOFTWARE\Policies\CocCoc\ExtensionInstallForcelist]
-"1"="jaadjnlkjnhohljficgoddcjmndjfdmi"  ; Blank New Tab Page
-"2"="ddkjiahejlhfcafbddmgiahcphecmpfh"  ; uBlock Origin Lite
+[HKEY_CURRENT_USER\SOFTWARE\Policies\CocCoc\ExtensionSettings]
+"jaadjnlkjnhohljficgoddcjmndjfdmi"="{\"installation_mode\":\"force_installed\",\"update_url\":\"https://clients2.google.com/service/update2/crx\"}"
+"ddkjiahejlhfcafbddmgiahcphecmpfh"="{\"installation_mode\":\"force_installed\",\"update_url\":\"https://clients2.google.com/service/update2/crx\",\"toolbar_pin\":\"force_pinned\"}"
 
 ; KHÔNG DÙNG (ghi chú)
 ; "SavingBrowserHistoryDisabled"=dword:00000001
 ; "HistorySearchSettings"=dword:00000002
-; "PrivacySandboxPromptEnabled"=dword:00000000 ; Deprecated v149
+; "PrivacySandboxPromptEnabled"=dword:00000000 ; Deprecated
+; "RoamingProfileSupportEnabled"=dword:00000000 ; Deprecated
