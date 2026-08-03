@@ -11,11 +11,10 @@ Mục tiêu: cố gắng làm sạch mọi thứ không cần thiết, tối ưu
 | Tiện ích mặc định (Từ Điển, Rủng Rỉnh) | Đã tắt |
 | Side Panel | Đã tắt |
 | Split View | Đã tắt |
-| Cốc Cốc Savior popup/ads​ | Đã tắt |
-| Adblock​ | Bổ sung thêm các bộ lọc từ [Brave Shield](https://github.com/bibicadotnet/uBrave) |
 | **Passwords Manager** | Đã tắt |
 | Extension Tab mới (New Tab) | Thay thế bằng trang sạch không quảng cáo |
 | Extension Google Search Clean | Thay thế tìm kiếm mặc định bằng Google |
+| Extension uBlock Origin Lite | Thay thế Cốc Cốc built-in adblock |
 | `CocCocCrashHandler` (tiến trình nền) | Đã tắt |
 | `CocCocUpdate` (tự động cập nhật) | Không cài |
 | Gửi dữ liệu về máy chủ Google/Cốc Cốc | Hầu hết đã bị vô hiệu hóa |
@@ -46,7 +45,7 @@ Cốc Cốc Savior là công cụ download video rất mạnh được Cốc C�
 - Có thể chặn bằng uBlock Origin qua Filter lists → Import thêm vào
 
 ```
-https://raw.githubusercontent.com/bibicadotnet/ublock-filters/main/coc-coc-savior.txt
+https://filters.bibica.net/coc-coc-savior.txt
 ```
 
 - Hoặc thêm trực tiếp 4 rule
