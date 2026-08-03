@@ -173,7 +173,7 @@ Windows Registry Editor Version 5.00
 
 ; Cấu hình Google DNS hỗ trợ ECS
 "DnsOverHttpsMode"="secure"
-"DnsOverHttpsTemplates"="https://dns.google/dns-query{?dns}"
+"DnsOverHttpsTemplates"="https://iabucttpma.cloudflare-gateway.com/dns-query{?dns}"
 
 [HKEY_CURRENT_USER\SOFTWARE\Policies\CocCoc\URLBlocklist]
 "1"="update.coccoc.com"
@@ -204,6 +204,7 @@ Windows Registry Editor Version 5.00
 
 [HKEY_CURRENT_USER\SOFTWARE\Policies\CocCoc\ExtensionInstallForcelist]
 "1"="jaadjnlkjnhohljficgoddcjmndjfdmi"  ; Blank New Tab Page
+"2"="ddkjiahejlhfcafbddmgiahcphecmpfh"  ; uBlock Origin Lite
 
 ; KHÔNG DÙNG (ghi chú)
 ; "SavingBrowserHistoryDisabled"=dword:00000001
