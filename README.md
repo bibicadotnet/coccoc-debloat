@@ -19,7 +19,7 @@ Mục tiêu: cố gắng làm sạch mọi thứ không cần thiết, tối ưu
 | `CocCocUpdate` (tự động cập nhật) | Không cài |
 | Gửi dữ liệu về máy chủ Google/Cốc Cốc | Hầu hết đã bị vô hiệu hóa |
 | Quyền riêng tư | Thiết lập ở mức cao:<br> - Tắt cookie bên thứ ba<br> - Tắt thông báo<br> - Tắt định vị & cảm biến chuyển động <br> - Có thể cài đặt Canvas Blocker giúp bạn ẩn danh hơn khi lướt web|
-| DNS mặc định | Sử dụng Cloudflare Gateway DNS hỗ trợ ECS giúp tăng tốc và chặn 1 phần quảng cáo |
+| DNS mặc định | Google DNS hỗ trợ ECS |
 | Tính năng tiết kiệm RAM | Bật chế độ Balanced memory savings |
 
 ---
