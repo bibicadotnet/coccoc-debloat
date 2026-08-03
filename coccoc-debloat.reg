@@ -170,7 +170,7 @@ Windows Registry Editor Version 5.00
 
 ; Cấu hình Google DNS hỗ trợ ECS
 "DnsOverHttpsMode"="secure"
-"DnsOverHttpsTemplates"="https://iabucttpma.cloudflare-gateway.com/dns-query{?dns}"
+"DnsOverHttpsTemplates"="https://dns.google/dns-query{?dns}"
 
 [HKEY_CURRENT_USER\SOFTWARE\Policies\CocCoc\URLBlocklist]
 "1"="update.coccoc.com"
