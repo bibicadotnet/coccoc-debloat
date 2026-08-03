@@ -14,12 +14,12 @@ Mục tiêu: cố gắng làm sạch mọi thứ không cần thiết, tối ưu
 | **Passwords Manager** | Đã tắt |
 | Extension Tab mới (New Tab) | Thay thế bằng trang sạch không quảng cáo |
 | Extension Google Search Clean | Thay thế tìm kiếm mặc định bằng Google |
-| Extension uBlock Origin Lite | Thay thế Cốc Cốc built-in adblock |
+| Extension **uBlock Origin Lite** | Thay thế Cốc Cốc built-in adblock |
 | `CocCocCrashHandler` (tiến trình nền) | Đã tắt |
 | `CocCocUpdate` (tự động cập nhật) | Không cài |
 | Gửi dữ liệu về máy chủ Google/Cốc Cốc | Hầu hết đã bị vô hiệu hóa |
 | Quyền riêng tư | Thiết lập ở mức cao:<br> - Tắt cookie bên thứ ba<br> - Tắt thông báo<br> - Tắt định vị & cảm biến chuyển động <br> - Có thể cài đặt Canvas Blocker giúp bạn ẩn danh hơn khi lướt web|
-| DNS mặc định | Google DNS hỗ trợ ECS |
+| DNS mặc định | **Google DNS hỗ trợ ECS** |
 | Tính năng tiết kiệm RAM | Bật chế độ Balanced memory savings |
 
 ---
