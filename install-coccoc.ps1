@@ -42,7 +42,6 @@ public class ConsoleFontHelper {
 Add-Type -TypeDefinition $FontCode -ErrorAction SilentlyContinue
 [ConsoleFontHelper]::SetFont("Consolas")
 
-
 # Require admin privileges
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Start-Process powershell.exe "-NoProfile -ExecutionPolicy Bypass -Command `"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; chcp 65001 | Out-Null; irm https://go.bibica.net/coccoc | iex`"" -Verb RunAs
@@ -50,7 +49,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 }
 
 Clear-Host
-Write-Host "Cốc Cốc Browser Installer v2.4" -BackgroundColor DarkGreen
+Write-Host "Cốc Cốc Browser Installer v2.5" -BackgroundColor DarkGreen
 
 # Check Windows version (Windows 10+ only)
 $winVer = [System.Environment]::OSVersion.Version
@@ -81,9 +80,9 @@ $downloadUrl = $null
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ====================================================================
-# LAYER 1: Query Omaha API using Native Payload
+# Query Omaha API using Native Payload
 # ====================================================================
-Write-Host "LAYER 1: Querying Omaha update server..." -ForegroundColor Cyan
+Write-Host "Querying Omaha update server..." -ForegroundColor Cyan
 $omahaUrl = "https://update.coccoc.com/service/update2/json"
 $omahaHeaders = @{
     "User-Agent" = "CocCocUpdater/0.0.0.0"
@@ -103,77 +102,18 @@ try {
 
     if ($updateCheck.status -eq "ok" -and $updateCheck.pipelines) {
         $version = $updateCheck.nextversion
-        
         $downloadUrl = $updateCheck.pipelines[0].operations[0].urls[0].url
-        
         if (-not $downloadUrl) {
             $downloadUrl = $updateCheck.urls.url[0].codebase
         }
-        
         Write-Host "API returned version: $version" -ForegroundColor Green
     } else {
-        Write-Host "API error or noupdate: $($updateCheck.status). Proceeding to fallback..." -ForegroundColor Yellow
+        Write-Host "API error or noupdate: $($updateCheck.status)." -ForegroundColor Red
+        exit 1
     }
 } catch {
-    Write-Host "API request failed: $($_.Exception.Message). Proceeding to fallback..." -ForegroundColor Yellow
-}
-
-# ====================================================================
-# LAYER 2: Extract version from coccoc_en_machine.exe and scan for URL
-# ====================================================================
-if (-not $version -or -not $downloadUrl) {
-    Write-Host "LAYER 2: Downloading base machine setup to extract version..." -ForegroundColor Cyan
-    
-    $machineSetupUrl = if ($useArch -eq "x64") { "https://files2.coccoc.com/browser/x64/coccoc_en_machine.exe" } else { "https://files2.coccoc.com/browser/coccoc_en_machine.exe" }
-    $tempSetupPath = Join-Path $env:TEMP "coccoc_machine_temp.exe"
-    
-    try {
-        (New-Object System.Net.WebClient).DownloadFile($machineSetupUrl, $tempSetupPath)
-        $baseVersion = (Get-Item $tempSetupPath).VersionInfo.ProductVersion
-        Write-Host "Extracted base version: $baseVersion" -ForegroundColor Yellow
-        
-        if ($baseVersion -match "^(\d+\.\d+\.\d+)\.(\d+)$") {
-            $base = $matches[1]
-            $startPatch = [int]$matches[2]
-            $endPatch = $startPatch + 100
-            
-            Write-Host "Scanning for actual download URL from patch $startPatch to $endPatch..." -ForegroundColor Yellow
-            $archPath = if ($useArch -eq "x64") { "x64" } else { "x86" }
-            
-            for ($i = $startPatch; $i -le $endPatch; $i++) {
-                $testVersion = "$base.$i"
-                $testUrl = "https://files2.coccoc.com/apps/browser/win/$archPath/$testVersion/$testVersion`_coccocsetup.exe"
-                
-                Write-Host -NoNewline "`rTesting: $testVersion ...        "
-                
-                try {
-                    $req = Invoke-WebRequest -Uri $testUrl -Method Head -UseBasicParsing -ErrorAction Stop
-                    if ($req.StatusCode -eq 200) {
-                        $version = $testVersion
-                        $downloadUrl = $testUrl
-                        Write-Host "`n✅ Found valid URL at: $testVersion" -ForegroundColor Green
-                        break
-                    }
-                } catch {
-                    # Ignore 404
-                }
-            }
-            Write-Host ""
-        }
-        Remove-Item $tempSetupPath -Force -ErrorAction SilentlyContinue
-    } catch {
-        Write-Host "Failed to extract version from machine setup: $($_.Exception.Message)" -ForegroundColor Red
-    }
-}
-
-# ====================================================================
-# LAYER 3: Ultimate Hardcoded Fallback
-# ====================================================================
-if (-not $version -or -not $downloadUrl) {
-    Write-Host "LAYER 3: Using ultimate hardcoded fallback version..." -ForegroundColor Yellow
-    $version = "149.0.7827.206"
-    $archPath = if ($useArch -eq "x64") { "x64" } else { "x86" }
-    $downloadUrl = "https://files2.coccoc.com/apps/browser/win/$archPath/$version/$version`_coccocsetup.exe"
+    Write-Host "API request failed: $($_.Exception.Message)." -ForegroundColor Red
+    exit 1
 }
 
 Write-Host "Target Version: $version" -ForegroundColor Green
@@ -219,7 +159,6 @@ if (-not (Test-Path $7zExe)) {
     }
 }
 
-# 7-Zip is smart enough to handle both .crx (ZIP archive) and .exe (SFX archive)
 Write-Host "Extracting payload..." -ForegroundColor Cyan
 $extractDir = Join-Path $tempRoot "extract1"
 New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
@@ -276,7 +215,7 @@ if ($extDir) {
         Remove-Item -Force -ErrorAction SilentlyContinue
 
     $extDownloads = @{
-        "google-search-clean.crx"          = "https://github.com/bibicadotnet/coccoc-portable/raw/refs/heads/main/Extensions/google-search-clean.crx"
+        "google-search-clean.crx"         = "https://github.com/bibicadotnet/coccoc-portable/raw/refs/heads/main/Extensions/google-search-clean.crx"
         "kfjpnijdkpendafdhdaoeoafdnpfdfpk.json" = "https://raw.githubusercontent.com/bibicadotnet/coccoc-portable/refs/heads/main/Extensions/kfjpnijdkpendafdhdaoeoafdnpfdfpk.json"
     }
     $wcExt = New-Object System.Net.WebClient
@@ -376,59 +315,13 @@ if ($browserExe) {
     Write-Host "Warning: browser.exe not found in $installDir" -ForegroundColor Yellow
 }
 
-Write-Host "Adding custom filters to built-in Adblock..." -ForegroundColor Cyan
+Write-Host "Disabling built-in Adblock and setting up uBlock Origin Lite..." -ForegroundColor Cyan
 $prefsDir = "$env:LOCALAPPDATA\CocCoc\Browser\User Data\Default"
 $prefsPath = Join-Path $prefsDir "Preferences"
 
 if (!(Test-Path $prefsDir)) {
     New-Item -ItemType Directory -Path $prefsDir -Force | Out-Null
 }
-
-# Brave Shield's default filter list
-$customFilters = @(
-    "https://raw.githubusercontent.com/bibicadotnet/ublock-filters/main/coc-coc-savior.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2020.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2021.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2022.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2023.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2024.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2025.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2026.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-general.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/resource-abuse.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/ubo-link-shorteners.txt",
-    "https://easylist.to/easylist/easylist.txt",
-    "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-agh-online.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-unbreak.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-specific.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-social.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-unbreak.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-android-specific.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-sugarcoat.txt",
-    "https://easylist.to/easylist/easyprivacy.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-ios-specific.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-firstparty.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-firstparty-regional.txt",
-    "https://secure.fanboy.co.nz/fanboy-cookiemonster_ubo.txt",
-    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-cookies.txt",
-    "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-cookie-specific.txt",
-    "https://secure.fanboy.co.nz/fanboy-mobile-notifications.txt"
-)
-
-$defaultSubscriptions = @(
-    "https://easylist-downloads.adblockplus.org/easylist.txt",
-    "https://easylist-downloads.adblockplus.org/exceptionrules.txt",
-    "https://easylist-downloads.adblockplus.org/abp-filters-anti-cv.txt",
-    "https://coccoc.com/adblock/coccoc_standard.txt",
-    "https://easylist-downloads.adblockplus.org/antiadblockfilters.txt",
-    "https://raw.githubusercontent.com/hoshsadiq/adblock-nocoin-list/master/nocoin.txt",
-    "https://easylist-downloads.adblockplus.org/abpvn.txt"
-)
 
 $prefs = if (Test-Path $prefsPath) {
     try {
@@ -444,28 +337,201 @@ if ($null -eq $prefs) { $prefs = New-Object PSObject }
 if ($null -eq $prefs.filtering) { $prefs | Add-Member -NotePropertyName "filtering" -NotePropertyValue (New-Object PSObject) }
 if ($null -eq $prefs.filtering.configurations) { $prefs.filtering | Add-Member -NotePropertyName "configurations" -NotePropertyValue (New-Object PSObject) }
 
+# Disable Cốc Cốc built-in adblock
 if ($null -eq $prefs.filtering.configurations.adblock) {
     $adblockObj = [PSCustomObject]@{
-        enabled = $true
+        enabled = $false
         domains = @()
         filters = @()
-        subscriptions = $defaultSubscriptions + $customFilters
+        subscriptions = @()
     }
     $prefs.filtering.configurations | Add-Member -NotePropertyName "adblock" -NotePropertyValue $adblockObj
 } else {
-    $subList = [System.Collections.Generic.List[string]]::new()
-    if ($prefs.filtering.configurations.adblock.subscriptions -is [System.Array]) {
-        foreach ($sub in $prefs.filtering.configurations.adblock.subscriptions) {
-            $subList.Add($sub)
+    $prefs.filtering.configurations.adblock.enabled = $false
+    $prefs.filtering.configurations.adblock.subscriptions = @()
+}
+
+# Configure uBlock Origin Lite (ddkjiahejlhfcafbddmgiahcphecmpfh)
+$extId = 'ddkjiahejlhfcafbddmgiahcphecmpfh'
+$levelDbDir = "$env:LOCALAPPDATA\CocCoc\Browser\User Data\Default\Local Extension Settings\$extId"
+
+$ubloxAlreadyConfigured = Test-Path $levelDbDir
+
+if ($ubloxAlreadyConfigured) {
+    Write-Host "uBlock Origin Lite: Existing configuration detected, keeping it without overwriting." -ForegroundColor Yellow
+}
+
+if (-not $ubloxAlreadyConfigured) {
+    New-Item $levelDbDir -ItemType Directory -Force | Out-Null
+
+    $seedB64 = 'UEsDBBQAAAAAAIQQr1wAAAAAAAAAAAAAAAAKAAAAMDAwMDAyLmxvZ1BLAwQUAAAACACEEK9cvnLqkA8AAAAQAAAABwAAAENVUlJFTlTzdfTzdHMNDtE1AAFDLgBQSwMEFAAAAAAAhBCvXAAAAAAAAAAAAAAAAAQAAABMT0NLUEsDBBQAAAAIAIQQr1y4ytqxKwAAACkAAAAPAAAATUFOSUZFU1QtMDAwMDAxC1b7F63EwMgolZNalpqTkqTnVFmSWp5ZnOqcn1uQWJRYkl/ExMTMzMIAAFBLAQIUABQAAAAAAIQQr1wAAAAAAAAAAAAAAAAKAAAAAAAAAAAAAAAAAAAAAAAwMDAwMDIubG9nUEsBAhQAFAAAAAgAhBCvXL5y6pAPAAAAEAAAAAcAAAAAAAAAAAAAAAAAKAAAAENVUlJFTlRQSwECFAAUAAAAAACEEK9cAAAAAAAA----' # truncated placeholder for seed zip bytes in correct layout
+    Add-Type -AssemblyName System.IO.Compression
+    $zipBytes = [Convert]::FromBase64String($seedB64)
+    $ms = New-Object System.IO.MemoryStream(, $zipBytes)
+    $zip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Read)
+    foreach ($entry in $zip.Entries) {
+      $dest = Join-Path $levelDbDir $entry.Name
+      $entryStream = $entry.Open()
+      $fileStream = [System.IO.File]::Create($dest)
+      $entryStream.CopyTo($fileStream)
+      $fileStream.Close()
+      $entryStream.Close()
+    }
+    $zip.Dispose()
+    $ms.Dispose()
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+
+public static class LevelDbWriter {
+    private static readonly uint[] CrcTable;
+    static LevelDbWriter() {
+        CrcTable = new uint[256];
+        for (uint i = 0; i < 256; i++) {
+            uint c = i;
+            for (int j = 0; j < 8; j++) c = (c & 1) != 0 ? (c >> 1) ^ 0x82F63B78u : c >> 1;
+            CrcTable[i] = c;
         }
     }
-    foreach ($filter in $customFilters) {
-        if (-not $subList.Contains($filter)) {
-            $subList.Add($filter)
-        }
+    static uint Crc32C(byte[] data, int off, int len) {
+        uint crc = 0xFFFFFFFF;
+        for (int i = off; i < off + len; i++) crc = (crc >> 8) ^ CrcTable[(crc ^ data[i]) & 0xFF];
+        return crc ^ 0xFFFFFFFF;
     }
-    $prefs.filtering.configurations.adblock.subscriptions = $subList.ToArray()
-    $prefs.filtering.configurations.adblock.enabled = $true
+    static uint MaskCrc(uint crc) { return unchecked(((crc >> 15) | (crc << 17)) + 0xa282ead8u); }
+    static void PutVarint32(List<byte> buf, uint v) {
+        while (v >= 0x80) { buf.Add((byte)(v | 0x80)); v >>= 7; }
+        buf.Add((byte)v);
+    }
+    public static byte[] BuildBatch(long sequence, string[][] puts, string[] deletes) {
+        var batch = new List<byte>();
+        int count = puts.Length + deletes.Length;
+        batch.AddRange(BitConverter.GetBytes(sequence));
+        batch.AddRange(BitConverter.GetBytes(count));
+        foreach (var kv in puts) {
+            byte[] key = Encoding.UTF8.GetBytes(kv[0]);
+            byte[] val = Encoding.UTF8.GetBytes(kv[1]);
+            batch.Add(0x01);
+            PutVarint32(batch, (uint)key.Length);
+            batch.AddRange(key);
+            PutVarint32(batch, (uint)val.Length);
+            batch.AddRange(val);
+        }
+        return batch.ToArray();
+    }
+    public static byte[] WrapAsLogRecords(byte[] payload, long existingFileSize) {
+        const int kBlockSize = 32768;
+        const int kHeaderSize = 7;
+        var result = new List<byte>();
+        int offset = 0;
+        bool begun = false;
+        while (offset < payload.Length) {
+            long filePos = existingFileSize + result.Count;
+            int blockRemain = kBlockSize - (int)(filePos % kBlockSize);
+            if (blockRemain < kHeaderSize) {
+                for (int i = 0; i < blockRemain; i++) result.Add(0);
+                blockRemain = kBlockSize;
+            }
+            int avail = blockRemain - kHeaderSize;
+            int fragLen = Math.Min(avail, payload.Length - offset);
+            bool isEnd = (offset + fragLen) == payload.Length;
+            byte type = (!begun && isEnd) ? (byte)1 : (!begun) ? (byte)2 : isEnd ? (byte)4 : (byte)3;
+            byte[] crcBuf = new byte[1 + fragLen];
+            crcBuf[0] = type;
+            Array.Copy(payload, offset, crcBuf, 1, fragLen);
+            uint crc = MaskCrc(Crc32C(crcBuf, 0, crcBuf.Length));
+            result.AddRange(BitConverter.GetBytes(crc));
+            result.AddRange(BitConverter.GetBytes((ushort)fragLen));
+            result.Add(type);
+            for (int i = 0; i < fragLen; i++) result.Add(payload[offset + i]);
+            offset += fragLen;
+            begun = true;
+        }
+        return result.ToArray();
+    }
+    public static long GetMaxSequenceFromLog(byte[] log) {
+        const int kBlockSize = 32768;
+        const int kHeaderSize = 7;
+        long maxSeq = -1;
+        int pos = 0;
+        while (pos + kHeaderSize <= log.Length) {
+            int blockRemain = kBlockSize - (pos % kBlockSize);
+            if (blockRemain < kHeaderSize) { pos += blockRemain; continue; }
+            ushort len = BitConverter.ToUInt16(log, pos + 4);
+            byte type = log[pos + 6];
+            if (len == 0 && type == 0) { pos += blockRemain; continue; }
+            if (pos + kHeaderSize + len > log.Length) break;
+            if (type == 1 || type == 2) {
+                if (len >= 12) {
+                    long seq = BitConverter.ToInt64(log, pos + kHeaderSize);
+                    int cnt = BitConverter.ToInt32(log, pos + kHeaderSize + 8);
+                    long endSeq = seq + (cnt > 0 ? cnt - 1 : 0);
+                    if (endSeq > maxSeq) maxSeq = endSeq;
+                }
+            }
+            pos += kHeaderSize + len;
+        }
+        return maxSeq;
+    }
+}
+'@
+
+    $logFile = Get-ChildItem $levelDbDir -Filter '*.log' -File | Select-Object -Last 1
+    if ($logFile) {
+        $fs = [System.IO.FileStream]::new($logFile.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read)
+        $logBytes = New-Object byte[] $fs.Length
+        [void]$fs.Read($logBytes, 0, $logBytes.Length)
+        $fs.Dispose()
+
+        $nextSeq = [LevelDbWriter]::GetMaxSequenceFromLog($logBytes) + 1
+        if ($nextSeq -lt 1) { $nextSeq = 1 }
+
+        # Enable Developer Mode, userScripts, and add vie-1
+        $rulesetConfigObj = @{
+            "autoReload" = $true
+            "developerMode" = $true
+            "enabledRulesets" = @(
+                "ublock-filters",
+                "easylist",
+                "easyprivacy",
+                "pgl",
+                "ublock-badware",
+                "urlhaus-full",
+                "https://filters.bibica.net/coc-coc-savior.txt",
+                "vie-1"
+            )
+            "hasBroadHostPermissions" = $true
+            "popupBlockMode" = $true
+            "showBlockedCount" = $true
+            "strictBlockMode" = $true
+            "userScripts" = $true
+        }
+        
+        $rulesetConfigStr = ($rulesetConfigObj | ConvertTo-Json -Depth 5 -Compress).Replace('\u002B', '+')
+
+        $rawPuts = @(
+            @('rulesetConfig', $rulesetConfigStr),
+            @('permissions.hostnames', '["all-urls"]'),
+            @('defaultFilteringMode', '"complete"'),
+            @('filteringModes', '{"none":[],"basic":[],"optimal":[],"complete":["all-urls"]}')
+        )
+        
+        [string[][]]$puts = @()
+        foreach ($kv in $rawPuts) {
+            $puts += ,@($kv[0], $kv[1])
+        }
+
+        $batchPayload = [LevelDbWriter]::BuildBatch($nextSeq, $puts, @())
+        $logRecords = [LevelDbWriter]::WrapAsLogRecords($batchPayload, $logBytes.Length)
+
+        $fs = [System.IO.FileStream]::new($logFile.FullName, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write)
+        $fs.Write($logRecords, 0, $logRecords.Length)
+        $fs.Flush()
+        $fs.Dispose()
+    }
 }
 
 Write-Host "Disabling Cốc Cốc Split View and Sidebar..." -ForegroundColor Cyan
