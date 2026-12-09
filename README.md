@@ -24,6 +24,7 @@ Mục tiêu: làm sạch các thành phần không cần thiết, tối ưu hi�
 | Quyền riêng tư | Thiết lập ở mức cao:<br> - Tắt cookie bên thứ ba<br> - Tắt thông báo<br> - Tắt định vị & cảm biến chuyển động<br> - Có thể cài thêm Canvas Blocker nếu muốn tăng cường ẩn danh |
 | DNS mặc định | Google DNS |
 | Tính năng tiết kiệm RAM | Sử dụng chế độ Balanced memory savings |
+| About Cốc Cốc | Ẩn trạng thái cập nhật và thêm thông tin Powered by Cốc Cốc Debloat liên kết tới dự án |
 
 ---
 
