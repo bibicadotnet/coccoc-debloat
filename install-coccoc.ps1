@@ -44,12 +44,18 @@ Add-Type -TypeDefinition $FontCode -ErrorAction SilentlyContinue
 
 # Require admin privileges
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Start-Process powershell.exe "-NoProfile -ExecutionPolicy Bypass -Command `"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; chcp 65001 | Out-Null; irm https://go.bibica.net/coccoc | iex`"" -Verb RunAs
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+        # Running from a local file: re-launch THIS file elevated (not the remote copy)
+        Start-Process powershell.exe "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
+    } else {
+        Start-Process powershell.exe "-NoProfile -ExecutionPolicy Bypass -Command `"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; chcp 65001 | Out-Null; irm https://go.bibica.net/coccoc | iex`"" -Verb RunAs
+    }
     exit
 }
 
 Clear-Host
-Write-Host "Cốc Cốc Browser Installer v2.6" -BackgroundColor DarkGreen
+$installerVersion = "2.7"
+Write-Host "Cốc Cốc Browser Installer v$installerVersion" -BackgroundColor DarkGreen
 
 # Check Windows version (Windows 10+ only)
 $winVer = [System.Environment]::OSVersion.Version
@@ -1206,6 +1212,283 @@ function Disable-AdblockUi {
     }
 }
 
+# ====================================================================
+# About page (coccoc://settings/help): hide the update status / error + icons.
+# Same logic as Chrome++ Next (pakpatch.cc / pakfile.cc), but applied once to the pak on disk
+# instead of hooking MapViewOfFile at runtime:
+#   1. Walk the pak index (v4/v5) and look at every gzip / zstd entry >= 10 KB.
+#   2. Decompress it, look for the settings-about-page template strings.
+#   3. Replace  ?hidden="${!this.showUpdateStatus_}"      -> hidden="true"
+#              ?hidden="${!this.shouldShowIcons_()}"      -> hidden="true"
+#      (optional) add an extra "secondary" line under the version number.
+#   4. Rebuild the pak with the patched entry stored uncompressed (Chrome accepts raw entries,
+#      and because we rewrite the whole file the entry no longer has to fit its old slot).
+# gzip entries use .NET; zstd entries need zstd.exe, which is downloaded only if a zstd entry is met.
+# ====================================================================
+$script:AboutPagePatcherCode = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+
+public static class AboutPagePatcher
+{
+    public static bool Quiet;
+    public static StringBuilder Buffer = new StringBuilder();
+    static void P(string s) { if (Quiet) Buffer.AppendLine(s); else Console.WriteLine(s); }
+
+    // Return codes: 0 patched, 1 unsupported pak, 2 target not found, 3 zstd.exe needed, 4 error
+    const int MinCandidateSize = 10 * 1024;       // same threshold as Chrome++ (compressed size)
+    const long MaxContentSize = 32L * 1024 * 1024;
+
+    static readonly string[] HideTargets = new string[] {
+        "?hidden=\"${!this.showUpdateStatus_}\"",
+        "?hidden=\"${!this.shouldShowIcons_()}\""
+    };
+    const string HideValue = "hidden=\"true\"";
+    const string VersionAnchor = "{aboutBrowserVersion}</div>";
+
+    static uint U32(byte[] b, int o) { return BitConverter.ToUInt32(b, o); }
+    static ushort U16(byte[] b, int o) { return BitConverter.ToUInt16(b, o); }
+
+    static bool IsGzip(byte[] b, int off, int len)
+    {
+        return len > 3 && b[off] == 0x1F && b[off + 1] == 0x8B && b[off + 2] == 0x08;
+    }
+    static bool IsZstd(byte[] b, int off, int len)
+    {
+        return len > 4 && b[off] == 0x28 && b[off + 1] == 0xB5 && b[off + 2] == 0x2F && b[off + 3] == 0xFD;
+    }
+
+    // Pak v4: version(4) count(4) encoding(1) | v5: version(4) encoding(4) count(2) aliases(2).
+    // Then (count + 1) entries of { uint16 id; uint32 offset }, the last one (id 0) marks the end of the data.
+    static bool ReadIndex(byte[] b, out int entriesPos, out int count)
+    {
+        entriesPos = 0; count = 0;
+        if (b.Length < 16) return false;
+        uint version = U32(b, 0);
+        if (version == 4)
+        {
+            if (b[8] != 1) return false;
+            count = (int)U32(b, 4);
+            entriesPos = 9;
+        }
+        else if (version == 5)
+        {
+            if (U32(b, 4) != 1) return false;
+            count = U16(b, 8);
+            entriesPos = 12;
+        }
+        else return false;
+        if (count <= 0) return false;
+        long end = (long)entriesPos + (long)(count + 1) * 6;
+        if (end > b.Length) return false;
+        if (U16(b, entriesPos + count * 6) != 0) return false;
+        return true;
+    }
+
+    static byte[] GunzipEntry(byte[] b, int off, int len)
+    {
+        try
+        {
+            using (MemoryStream ms = new MemoryStream(b, off, len, false))
+            using (GZipStream gz = new GZipStream(ms, CompressionMode.Decompress))
+            using (MemoryStream o = new MemoryStream())
+            {
+                byte[] buf = new byte[65536];
+                int r; long total = 0;
+                while ((r = gz.Read(buf, 0, buf.Length)) > 0)
+                {
+                    total += r;
+                    if (total > MaxContentSize) return null;
+                    o.Write(buf, 0, r);
+                }
+                return o.ToArray();
+            }
+        }
+        catch { return null; }
+    }
+
+    static byte[] ZstdEntry(byte[] b, int off, int len, string exe, string tmp)
+    {
+        try
+        {
+            string inF = Path.Combine(tmp, "e.zst");
+            string outF = Path.Combine(tmp, "e.bin");
+            using (FileStream fs = new FileStream(inF, FileMode.Create, FileAccess.Write)) fs.Write(b, off, len);
+            if (File.Exists(outF)) File.Delete(outF);
+            ProcessStartInfo psi = new ProcessStartInfo(exe, "-d -q -f \"" + inF + "\" -o \"" + outF + "\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            using (Process p = Process.Start(psi))
+            {
+                p.WaitForExit();
+                if (p.ExitCode != 0) return null;
+            }
+            if (!File.Exists(outF)) return null;
+            if (new FileInfo(outF).Length > MaxContentSize) return null;
+            return File.ReadAllBytes(outF);
+        }
+        catch { return null; }
+    }
+
+    public static int Run(string pakPath, string zstdExe, string extraLine)
+    {
+        string tmp = null;
+        try
+        {
+            byte[] b = File.ReadAllBytes(pakPath);
+            int ep, n;
+            if (!ReadIndex(b, out ep, out n)) { P("  " + Path.GetFileName(pakPath) + ": not a supported pak (v4/v5, UTF-8)."); return 1; }
+
+            int[] ids = new int[n + 1];
+            long[] offs = new long[n + 1];
+            for (int i = 0; i <= n; i++) { ids[i] = U16(b, ep + i * 6); offs[i] = U32(b, ep + i * 6 + 2); }
+            for (int i = 0; i < n; i++)
+                if (offs[i] > offs[i + 1] || offs[i + 1] > b.Length) { P("  Pak index is not ascending, refusing to rebuild."); return 1; }
+
+            // Lossless byte<->string round trip: Latin-1 maps every byte to one char.
+            Encoding latin1 = Encoding.GetEncoding(28591);
+            string extra = "";
+            if (!String.IsNullOrEmpty(extraLine)) extra = latin1.GetString(Encoding.UTF8.GetBytes(extraLine));
+
+            bool needZstd = false;
+            List<string> seen = new List<string>();
+
+            for (int i = 0; i < n; i++)
+            {
+                int off = (int)offs[i];
+                int len = (int)(offs[i + 1] - offs[i]);
+                if (len < MinCandidateSize) continue;
+
+                byte[] content = null;
+                if (IsGzip(b, off, len)) content = GunzipEntry(b, off, len);
+                else if (IsZstd(b, off, len))
+                {
+                    if (zstdExe == null) { needZstd = true; continue; }
+                    if (tmp == null)
+                    {
+                        tmp = Path.Combine(Path.GetTempPath(), "coccoc_pak_" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(tmp);
+                    }
+                    content = ZstdEntry(b, off, len, zstdExe, tmp);
+                }
+                if (content == null) continue;
+
+                string text = latin1.GetString(content);
+                int hits = 0;
+                foreach (string t in HideTargets)
+                {
+                    if (text.IndexOf(t, StringComparison.Ordinal) >= 0) { text = text.Replace(t, HideValue); hits++; }
+                }
+                if (hits == 0)
+                {
+                    if (seen.Count < 6 && (text.IndexOf("settings-about-page", StringComparison.Ordinal) >= 0 ||
+                                           text.IndexOf("showUpdateStatus_", StringComparison.Ordinal) >= 0))
+                        seen.Add("id " + ids[i] + " (" + content.Length + " bytes)");
+                    continue;
+                }
+
+                if (extra.Length > 0)
+                {
+                    if (text.IndexOf(VersionAnchor, StringComparison.Ordinal) >= 0)
+                        text = text.Replace(VersionAnchor, VersionAnchor + "<div class=\"secondary\">" + extra + "</div>");
+                    else
+                        P("  Extra line skipped: version anchor not found.");
+                }
+
+                byte[] patched = latin1.GetBytes(text);
+                long delta = (long)patched.Length - len;
+                byte[] r = new byte[b.Length + delta];
+                Array.Copy(b, 0, r, 0, off);
+                Array.Copy(patched, 0, r, off, patched.Length);
+                Array.Copy(b, off + len, r, off + patched.Length, b.Length - (off + len));
+                for (int k = 0; k <= n; k++)
+                {
+                    long no = offs[k] + (k > i ? delta : 0);
+                    Array.Copy(BitConverter.GetBytes((uint)no), 0, r, ep + k * 6 + 2, 4);
+                }
+
+                string newPath = pakPath + ".new";
+                File.WriteAllBytes(newPath, r);
+                File.SetAttributes(pakPath, FileAttributes.Normal);
+                File.Delete(pakPath);
+                File.Move(newPath, pakPath);
+                P("  " + Path.GetFileName(pakPath) + ": entry id " + ids[i] + " patched (" + hits + " rule(s), " + len + " -> " + patched.Length + " bytes, now stored raw).");
+                return 0;
+            }
+
+            if (needZstd) return 3;
+            P("  " + Path.GetFileName(pakPath) + ": no entry contains the update-status template.");
+            if (seen.Count > 0) P("  Entries mentioning the About page but not matching: " + String.Join(", ", seen.ToArray()));
+            return 2;
+        }
+        catch (Exception e) { P("  Error: " + e.Message); return 4; }
+        finally
+        {
+            if (tmp != null) { try { Directory.Delete(tmp, true); } catch { } }
+        }
+    }
+}
+'@
+
+function Get-ZstdExe {
+    if ($script:ZstdExePath -and (Test-Path $script:ZstdExePath)) { return $script:ZstdExePath }
+    $cmd = Get-Command zstd.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $script:ZstdExePath = $cmd.Source; return $script:ZstdExePath }
+
+    $asset = if ([Environment]::Is64BitOperatingSystem) { "zstd-v1.5.7-win64.zip" } else { "zstd-v1.5.7-win32.zip" }
+    $zip = Join-Path $tempRoot "zstd.zip"
+    $dir = Join-Path $tempRoot "zstd"
+    Write-Host "  Downloading zstd ($asset)..." -ForegroundColor DarkGray
+    $wcZ = New-Object System.Net.WebClient
+    try { $wcZ.DownloadFile("https://github.com/facebook/zstd/releases/download/v1.5.7/$asset", $zip) } finally { $wcZ.Dispose() }
+    Expand-Archive -Path $zip -DestinationPath $dir -Force
+    $exe = Get-ChildItem $dir -Filter "zstd.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $exe) { throw "zstd.exe not found in $asset" }
+    $script:ZstdExePath = $exe.FullName
+    return $script:ZstdExePath
+}
+
+function Disable-AboutUpdateStatus {
+    param([string]$VersionDir, [string]$ExtraLine = "")
+
+    if (-not ([System.Management.Automation.PSTypeName]'AboutPagePatcher').Type) {
+        Add-Type -TypeDefinition $script:AboutPagePatcherCode -Language CSharp
+    }
+    [AboutPagePatcher]::Quiet = $true
+
+    # resources.pak first (that is where Chrome++ finds it); the other top-level .pak files are only a fallback
+    $paks = @(Get-ChildItem $VersionDir -Filter "*.pak" -File -ErrorAction SilentlyContinue |
+        Sort-Object { if ($_.Name -eq "resources.pak") { 0 } else { 1 } })
+    if ($paks.Count -eq 0) { Write-Host "  Warning: no .pak file in $VersionDir" -ForegroundColor Yellow; return }
+
+    $details = ""
+    foreach ($pak in $paks) {
+        [void][AboutPagePatcher]::Buffer.Clear()
+        $rc = [AboutPagePatcher]::Run($pak.FullName, $null, $ExtraLine)
+        if ($rc -eq 3) {
+            try {
+                $zstd = Get-ZstdExe
+                [void][AboutPagePatcher]::Buffer.Clear()
+                $rc = [AboutPagePatcher]::Run($pak.FullName, $zstd, $ExtraLine)
+            } catch {
+                Write-Host "  Warning: cannot get zstd.exe: $($_.Exception.Message)" -ForegroundColor Yellow
+                return
+            }
+        }
+        $details += [AboutPagePatcher]::Buffer.ToString()
+        if ($rc -eq 0) {
+            Write-Host "  Patched: About page (update status hidden) in $($pak.Name)" -ForegroundColor DarkGray
+            return
+        }
+    }
+    Write-Host "  Warning: About page patch skipped. Details:" -ForegroundColor Yellow
+    Write-Host $details -ForegroundColor DarkGray
+}
+
 Write-Host "Patching browser.dll..." -ForegroundColor Cyan
 Get-ChildItem $installDir -Filter "browser.dll" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
     $dllPath = $_.FullName
@@ -1219,6 +1502,15 @@ Get-ChildItem $installDir -Filter "browser.dll" -Recurse -ErrorAction SilentlyCo
     }
 }
 
+
+Write-Host "Patching About page..." -ForegroundColor Cyan
+# Extra line shown under the version number on the About page (same idea as "Powered by Chrome++ Next 1.20.2 (64-bit)").
+# Same HTML shape as Chrome++: Powered by <a>Name</a> version. Set to "" to skip.
+$aboutArch = if ($useArch -eq "x64") { "64-bit" } else { "32-bit" }
+$aboutExtraLine = 'Powered by <a target="_blank" href="https://github.com/bibicadotnet/coccoc-debloat">Cốc Cốc Debloat</a> v' + $installerVersion + " ($aboutArch)"
+Get-ChildItem $installDir -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+    ForEach-Object { Disable-AboutUpdateStatus -VersionDir $_.FullName -ExtraLine $aboutExtraLine }
 
 Write-Host "Suppressing outdated-browser update notification..." -ForegroundColor Cyan
 $verDir = Get-ChildItem $installDir -Directory -ErrorAction SilentlyContinue |
@@ -1282,7 +1574,7 @@ if ($browserExe) {
 #     "+id" = ruleset enabled, "-id" = a default ruleset turned off, plus developerMode and filteringModes.
 #   To change the install config, only replace that JSON.
 #   List URLs ("+https://...") only get a bare entry; uBOL downloads and compiles them itself when the browser starts.
-# Later runs (update): read the existing storage offline and touch ONLY one thing:
+# Later runs (update): read the existing storage offline (log + compacted .ldb tables) and touch ONLY one thing:
 #   every "+https://..." list in the JSON must exist and be enabled (added/enabled if not). Everything else is kept as the user set it.
 # ====================================================================
 $ubolDesiredJson = @'
@@ -1310,13 +1602,13 @@ $ubolDesiredJson = @'
 $ubolDefaultRulesetIds = @('ublock-filters', 'easylist', 'easyprivacy', 'pgl', 'ublock-badware', 'urlhaus-full')
 $ubolManifestB64 = 'cEXVcSQAAQEabGV2ZWxkYi5CeXRld2lzZUNvbXBhcmF0b3ICAwkAAwQECg=='
 
-$script:UbolLevelDbCode = @'
+$script:UbolLevelDbV2Code = @'
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
-public static class UbolLevelDb
+public static class UbolLevelDbV2
 {
     const int Block = 32768;
     static readonly uint[] T = MakeTable();
@@ -1445,6 +1737,211 @@ public static class UbolLevelDb
         }
         return o.ToArray();
     }
+
+    // ------------------------------------------------------------------
+    // Full reader: *.log (WAL) + *.ldb / *.sst (compacted SSTables, snappy or raw).
+    // Every entry carries its sequence number, so the newest version of a key wins
+    // and deletions (tombstones) are honoured, no matter which file holds it.
+    // ------------------------------------------------------------------
+    class Item { public ulong Seq; public string Val; public bool Del; }
+
+    static ulong ReadVarint64(byte[] b, ref int p)
+    {
+        ulong r = 0; int s = 0;
+        while (true)
+        {
+            if (p >= b.Length || s > 63) throw new InvalidDataException("Bad varint");
+            byte x = b[p++];
+            r |= ((ulong)(x & 0x7F)) << s;
+            s += 7;
+            if ((x & 0x80) == 0) return r;
+        }
+    }
+
+    static void Put(Dictionary<string, Item> all, string k, ulong seq, string v, bool del)
+    {
+        Item it;
+        if (all.TryGetValue(k, out it) && it.Seq >= seq) return;
+        if (it == null) { it = new Item(); all[k] = it; }
+        it.Seq = seq; it.Val = v; it.Del = del;
+    }
+
+    static void ApplyBatchSeq(byte[] rec, Dictionary<string, Item> all)
+    {
+        ulong seq = BitConverter.ToUInt64(rec, 0);
+        int count = BitConverter.ToInt32(rec, 8);
+        int q = 12;
+        for (int i = 0; i < count; i++)
+        {
+            byte op = rec[q++];
+            int kl = ReadVarint(rec, ref q);
+            string k = Encoding.UTF8.GetString(rec, q, kl); q += kl;
+            if (op == 1)
+            {
+                int vl = ReadVarint(rec, ref q);
+                Put(all, k, seq + (ulong)i, Encoding.UTF8.GetString(rec, q, vl), false); q += vl;
+            }
+            else Put(all, k, seq + (ulong)i, null, true);
+        }
+    }
+
+    static void ReadLogSeq(byte[] data, Dictionary<string, Item> all)
+    {
+        int p = 0;
+        MemoryStream asm = new MemoryStream();
+        while (true)
+        {
+            int left = Block - (p % Block);
+            if (left < 7) { p += left; continue; }
+            if (p + 7 > data.Length) break;
+            uint crc = BitConverter.ToUInt32(data, p);
+            int len = data[p + 4] | (data[p + 5] << 8);
+            byte ty = data[p + 6];
+            if (ty == 0 && len == 0) { p += left; continue; }
+            if (p + 7 + len > data.Length) break;
+            if (MaskedCrc(ty, data, p + 7, len) != crc) throw new InvalidDataException("LevelDB log CRC mismatch at offset " + p);
+            if (ty == 1 || ty == 2) asm.SetLength(0);
+            asm.Write(data, p + 7, len);
+            p += 7 + len;
+            if (ty == 1 || ty == 4) { ApplyBatchSeq(asm.ToArray(), all); asm.SetLength(0); }
+        }
+    }
+
+    static byte[] Snappy(byte[] src, int off, int len)
+    {
+        int p = off, end = off + len;
+        ulong ulen = 0; int sh = 0;
+        while (true)
+        {
+            if (p >= end || sh > 35) throw new InvalidDataException("Bad snappy header");
+            byte x = src[p++];
+            ulen |= ((ulong)(x & 0x7F)) << sh; sh += 7;
+            if ((x & 0x80) == 0) break;
+        }
+        if (ulen > 256UL * 1024 * 1024) throw new InvalidDataException("Snappy size too large");
+        byte[] dst = new byte[(int)ulen];
+        int d = 0;
+        while (p < end)
+        {
+            int tag = src[p++];
+            int ty = tag & 3;
+            if (ty == 0)
+            {
+                int l = tag >> 2;
+                if (l < 60) l += 1;
+                else
+                {
+                    int nb = l - 59; l = 0;
+                    for (int i = 0; i < nb; i++) l |= src[p++] << (8 * i);
+                    l += 1;
+                }
+                if (p + l > end || d + l > dst.Length) throw new InvalidDataException("Snappy literal overrun");
+                Buffer.BlockCopy(src, p, dst, d, l);
+                p += l; d += l;
+            }
+            else
+            {
+                int l, o;
+                if (ty == 1) { l = ((tag >> 2) & 7) + 4; o = ((tag >> 5) << 8) | src[p++]; }
+                else if (ty == 2) { l = (tag >> 2) + 1; o = src[p] | (src[p + 1] << 8); p += 2; }
+                else { l = (tag >> 2) + 1; o = BitConverter.ToInt32(src, p); p += 4; }
+                if (o <= 0 || o > d || d + l > dst.Length) throw new InvalidDataException("Snappy copy out of range");
+                for (int i = 0; i < l; i++) { dst[d] = dst[d - o]; d++; }
+            }
+        }
+        if (d != dst.Length) throw new InvalidDataException("Snappy length mismatch");
+        return dst;
+    }
+
+    // block = contents(size) + type(1) + crc(4)
+    static byte[] ReadBlock(byte[] f, long off, long size)
+    {
+        if (off < 0 || size < 0 || off + size + 5 > f.Length) throw new InvalidDataException("Block outside file");
+        byte t = f[off + size];
+        if (t == 0)
+        {
+            byte[] r = new byte[size];
+            Buffer.BlockCopy(f, (int)off, r, 0, (int)size);
+            return r;
+        }
+        if (t == 1) return Snappy(f, (int)off, (int)size);
+        throw new InvalidDataException("Unsupported block compression type " + t);
+    }
+
+    // Prefix-compressed entries: shared, non_shared, value_len, key_delta, value. Restart array at the end.
+    static List<KeyValuePair<byte[], byte[]>> ParseBlock(byte[] blk)
+    {
+        var res = new List<KeyValuePair<byte[], byte[]>>();
+        int n = blk.Length;
+        if (n < 4) throw new InvalidDataException("Block too small");
+        int restarts = BitConverter.ToInt32(blk, n - 4);
+        long limit = (long)n - 4 - 4L * restarts;
+        if (restarts < 0 || limit < 0) throw new InvalidDataException("Bad restart array");
+        int p = 0;
+        byte[] key = new byte[0];
+        while (p < limit)
+        {
+            int shared = ReadVarint(blk, ref p);
+            int nonShared = ReadVarint(blk, ref p);
+            int vlen = ReadVarint(blk, ref p);
+            if (shared > key.Length || p + nonShared + vlen > limit) throw new InvalidDataException("Bad block entry");
+            byte[] nk = new byte[shared + nonShared];
+            Buffer.BlockCopy(key, 0, nk, 0, shared);
+            Buffer.BlockCopy(blk, p, nk, shared, nonShared);
+            p += nonShared;
+            byte[] val = new byte[vlen];
+            Buffer.BlockCopy(blk, p, val, 0, vlen);
+            p += vlen;
+            key = nk;
+            res.Add(new KeyValuePair<byte[], byte[]>(nk, val));
+        }
+        return res;
+    }
+
+    static void ReadTable(byte[] f, Dictionary<string, Item> all)
+    {
+        if (f.Length < 48) throw new InvalidDataException("Table too small");
+        int fp = f.Length - 48;
+        if (BitConverter.ToUInt64(f, f.Length - 8) != 0xdb4775248b80fb57UL) throw new InvalidDataException("Bad table magic");
+        ReadVarint64(f, ref fp); ReadVarint64(f, ref fp);          // metaindex handle (unused)
+        ulong idxOff = ReadVarint64(f, ref fp);
+        ulong idxSize = ReadVarint64(f, ref fp);
+        byte[] index = ReadBlock(f, (long)idxOff, (long)idxSize);
+        foreach (var ie in ParseBlock(index))
+        {
+            int hp = 0;
+            ulong bo = ReadVarint64(ie.Value, ref hp);
+            ulong bs = ReadVarint64(ie.Value, ref hp);
+            byte[] data = ReadBlock(f, (long)bo, (long)bs);
+            foreach (var e in ParseBlock(data))
+            {
+                byte[] ik = e.Key;
+                if (ik.Length < 8) continue;
+                ulong tag = BitConverter.ToUInt64(ik, ik.Length - 8);
+                ulong seq = tag >> 8;
+                bool del = (tag & 0xFF) == 0;
+                string uk = Encoding.UTF8.GetString(ik, 0, ik.Length - 8);
+                Put(all, uk, seq, del ? null : Encoding.UTF8.GetString(e.Value), del);
+            }
+        }
+    }
+
+    // Returns the live key/value state of the whole LevelDB directory. Throws if anything cannot be read.
+    public static Dictionary<string, string> ReadAll(string dir)
+    {
+        var all = new Dictionary<string, Item>();
+        var files = new List<string>(Directory.GetFiles(dir));
+        files.Sort(StringComparer.OrdinalIgnoreCase);
+        foreach (string fn in files)
+        {
+            string ext = Path.GetExtension(fn).ToLowerInvariant();
+            if (ext == ".ldb" || ext == ".sst") ReadTable(File.ReadAllBytes(fn), all);
+            else if (ext == ".log") ReadLogSeq(File.ReadAllBytes(fn), all);
+        }
+        var res = new Dictionary<string, string>();
+        foreach (KeyValuePair<string, Item> kv in all) if (!kv.Value.Del) res[kv.Key] = kv.Value.Val;
+        return res;
+    }
 }
 '@
 
@@ -1476,7 +1973,7 @@ function Save-UbolDb {
     param([string]$Dir, $State, [string]$ManifestB64)
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     # MANIFEST-000001 names log 000003
-    [IO.File]::WriteAllBytes("$Dir\000003.log", [UbolLevelDb]::BuildLog($State))
+    [IO.File]::WriteAllBytes("$Dir\000003.log", [UbolLevelDbV2]::BuildLog($State))
     [IO.File]::WriteAllBytes("$Dir\MANIFEST-000001", [Convert]::FromBase64String($ManifestB64))
     [IO.File]::WriteAllBytes("$Dir\CURRENT", [Text.Encoding]::ASCII.GetBytes("MANIFEST-000001`n"))
 }
@@ -1484,8 +1981,8 @@ function Save-UbolDb {
 function Sync-UbolConfig {
     param([string]$Dir, [string]$DesiredJson, [string[]]$DefaultIds, [string]$ManifestB64)
 
-    if (-not ([System.Management.Automation.PSTypeName]'UbolLevelDb').Type) {
-        Add-Type -TypeDefinition $script:UbolLevelDbCode -Language CSharp
+    if (-not ([System.Management.Automation.PSTypeName]'UbolLevelDbV2').Type) {
+        Add-Type -TypeDefinition $script:UbolLevelDbV2Code -Language CSharp
     }
     $desired = $DesiredJson | ConvertFrom-Json
     $hasData = (Test-Path $Dir) -and @(Get-ChildItem $Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.log', '.ldb' }).Count -gt 0
@@ -1536,17 +2033,17 @@ function Sync-UbolConfig {
     }
 
     # ---------- later runs: only make sure the "+https://..." lists exist and are enabled ----------
-    if (Get-ChildItem $Dir -Filter '*.ldb' -File -ErrorAction SilentlyContinue) {
-        Write-Host "  uBOL storage was already compacted (*.ldb found); sync skipped, existing settings kept." -ForegroundColor Yellow
-        return
-    }
-    $state = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+    # Read the whole storage offline: *.log (WAL) + *.ldb (compacted SSTables) are merged by sequence number,
+    # so it does not matter whether Chromium has already compacted the DB or not.
+    $state = $null
     try {
-        foreach ($l in @(Get-ChildItem $Dir -Filter '*.log' -File | Sort-Object Name)) {
-            [UbolLevelDb]::ReadLog([IO.File]::ReadAllBytes($l.FullName), $state)
-        }
+        $state = [UbolLevelDbV2]::ReadAll($Dir)
     } catch {
         Write-Host "  Cannot read uBOL storage ($($_.Exception.Message)); left untouched." -ForegroundColor Yellow
+        return
+    }
+    if ($state.Count -eq 0) {
+        Write-Host "  uBOL storage is empty; left untouched." -ForegroundColor Yellow
         return
     }
 
