@@ -215,7 +215,7 @@ if ($extDir) {
         Remove-Item -Force -ErrorAction SilentlyContinue
 
     $extDownloads = @{
-        "google-search-clean.crx"         = "https://github.com/bibicadotnet/coccoc-portable/raw/refs/heads/main/Extensions/google-search-clean.crx"
+        "google-search-clean.crx"               = "https://github.com/bibicadotnet/coccoc-portable/raw/refs/heads/main/Extensions/google-search-clean.crx"
         "kfjpnijdkpendafdhdaoeoafdnpfdfpk.json" = "https://raw.githubusercontent.com/bibicadotnet/coccoc-portable/refs/heads/main/Extensions/kfjpnijdkpendafdhdaoeoafdnpfdfpk.json"
     }
     $wcExt = New-Object System.Net.WebClient
@@ -265,6 +265,626 @@ if ($LASTEXITCODE -ge 8) {
     Write-Host "Warning: robocopy exit $LASTEXITCODE, check install directory." -ForegroundColor Yellow
 }
 
+function Set-FeatureDefaults {
+    # Disable: set the feature's default state to 0 (off)
+    # Hide   : change the first character of the feature name string in .rdata, so overrides from the
+    #          server (variations) / command line no longer match the name and the feature keeps its default (off)
+    param([string]$Path, [string[]]$Disable = @(), [string[]]$Hide = @())
+
+    $done = @()
+    $all = @(@($Disable) + @($Hide) | Select-Object -Unique)
+    $enc = [Text.Encoding]::GetEncoding(28591)
+    $fs  = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+    try {
+        $r = New-Object IO.BinaryReader($fs)
+
+        # PE header
+        $fs.Seek(0x3C, 0) | Out-Null
+        $coff = $r.ReadUInt32() + 4
+        $fs.Seek($coff, 0) | Out-Null
+        $hdr    = $r.ReadBytes(22)
+        $is64   = [BitConverter]::ToUInt16($hdr, 0) -eq 0x8664
+        $isPE32 = [BitConverter]::ToUInt16($hdr, 20) -eq 0x010b
+        $wsz    = if ($is64) { 8 } else { 4 }
+        $fs.Seek($coff + 20 + 24 + $(if ($isPE32) { 4 } else { 0 }), 0) | Out-Null
+        $imageBase = if ($isPE32) { [uint64]$r.ReadUInt32() } else { $r.ReadUInt64() }
+
+        # Sections (.rdata / .data)
+        $numSections = [BitConverter]::ToUInt16($hdr, 2)
+        $optSize     = [BitConverter]::ToUInt16($hdr, 16)
+        $fs.Seek($coff + 20 + $optSize, 0) | Out-Null
+        $sec = @{}
+        foreach ($n in 1..$numSections) {
+            $s = $r.ReadBytes(40)
+            $z = [Array]::IndexOf($s, [byte]0)
+            $name = $enc.GetString($s, 0, $(if ($z -lt 0) { 8 } else { [math]::Min(8, $z) }))
+            if ($name -in '.rdata', '.data') {
+                $sec[$name.Substring(1)] = @{
+                    addr    = $imageBase + [uint64][BitConverter]::ToUInt32($s, 12)
+                    size    = [BitConverter]::ToUInt32($s, 16)
+                    filePos = [BitConverter]::ToUInt32($s, 20)
+                }
+            }
+        }
+        if (-not ($sec.rdata -and $sec.data)) { throw "Cannot find .rdata/.data section" }
+
+        # .rdata: every position of the string "Name\0" (no need for a preceding \0: the linker may merge string tails, e.g. "kName")
+        $cands = @{}
+        $fs.Seek($sec.rdata.filePos, 0) | Out-Null
+        $cur = 0; $step = 1MB; $overlap = 1KB
+        while ($cur -lt $sec.rdata.size) {
+            $want = [int][math]::Min([long]$step, [long]$sec.rdata.size - $cur)
+            $buf = $r.ReadBytes($want)
+            if ($buf.Length -eq 0) { break }
+            $str = $enc.GetString($buf)
+            foreach ($f in $all) {
+                $from = 0
+                while (($p = $str.IndexOf("$f`0", $from, [StringComparison]::Ordinal)) -ge 0) {
+                    if (-not $cands.ContainsKey($f)) { $cands[$f] = New-Object Collections.ArrayList }
+                    [void]$cands[$f].Add([uint64]($sec.rdata.addr + $cur + $p))
+                    $from = $p + 1
+                }
+            }
+            if ($cur + $buf.Length -ge $sec.rdata.size) { break }
+            $cur += $step - $overlap
+            $fs.Seek(-$overlap, [IO.SeekOrigin]::Current) | Out-Null
+        }
+
+        # .data: pointer to the feature name; the adjacent word is the default state (0/1)
+        $fs.Seek($sec.data.filePos, 0) | Out-Null
+        $buf = $r.ReadBytes($sec.data.size)
+        # Note: do not assign directly from "if" because PowerShell would unroll the array into object[]
+        if ($is64) { $words = [uint64[]]::new($buf.Length -shr 3) } else { $words = [uint32[]]::new($buf.Length -shr 2) }
+        [Buffer]::BlockCopy($buf, 0, $words, 0, $words.Length * $wsz)
+        $buf = $null
+        $wordType = $words[0].GetType()
+
+        foreach ($f in $all) {
+            if (-not $cands.ContainsKey($f)) {
+                Write-Host "  Not in this build, skipped: $f" -ForegroundColor DarkGray
+                continue
+            }
+            $hits = New-Object Collections.ArrayList
+            foreach ($va in ($cands[$f] | Sort-Object -Unique)) {
+                $needle = $va -as $wordType
+                $i = [Array]::IndexOf($words, $needle)
+                while ($i -ge 0) {
+                    if ($i + 1 -lt $words.Length -and $words[$i + 1] -in 0, 1) {
+                        [void]$hits.Add([pscustomobject]@{ Va = $va; Slot = $i + 1 })
+                    }
+                    $i = [Array]::IndexOf($words, $needle, $i + 1)
+                }
+            }
+            if ($hits.Count -eq 0) {
+                Write-Host "  Feature struct not found, skipped: $f" -ForegroundColor DarkYellow
+                continue
+            }
+            if ($hits.Count -gt 1) {
+                Write-Host "  Ambiguous ($($hits.Count) matches), skipped: $f" -ForegroundColor DarkYellow
+                continue
+            }
+            $h = $hits[0]
+
+            if ($f -in $Disable -and $words[$h.Slot] -ne 0) {
+                $fs.Seek($sec.data.filePos + $h.Slot * $wsz, 0) | Out-Null
+                $fs.WriteByte(0)
+            }
+            if ($f -in $Hide) {
+                $fs.Seek($sec.rdata.filePos + [int64]($h.Va - $sec.rdata.addr), 0) | Out-Null
+                $fs.WriteByte(0x5F)   # '_'
+            }
+            $done += $f
+        }
+    } finally {
+        $fs.Close()
+    }
+    return $done
+}
+
+function Set-UpdateClientsVersion {
+    param([string]$Version)
+
+    $guids = @("{430FD4D0-B729-4F61-AA34-91526481799D}", "{C0CC0CBB-47DD-46FF-A04D-7011A06486E1}")
+    $hklm  = if ([Environment]::Is64BitOperatingSystem) { "HKLM:\SOFTWARE\WOW6432Node\CocCoc\Update\Clients" } else { "HKLM:\SOFTWARE\CocCoc\Update\Clients" }
+    $roots = @($hklm, "HKCU:\SOFTWARE\CocCoc\Update\Clients")
+
+    $okCount = 0
+    foreach ($root in $roots) {
+        foreach ($g in $guids) {
+            $key = Join-Path $root $g
+            try {
+                if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+                New-ItemProperty -Path $key -Name "pv" -Value $Version -PropertyType String -Force | Out-Null
+                $okCount++
+            } catch {
+                Write-Host "  Warning: Cannot write ${key}: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+    }
+    if ($okCount -gt 0) { Write-Host "  Installed version set: $Version" -ForegroundColor DarkGray }
+}
+
+$script:PaidIconsPatcherCode = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+public static class PaidIconsPatcher
+{
+    public static bool Quiet;
+    public static StringBuilder Buffer = new StringBuilder();
+    static void P(string s) { if (Quiet) Buffer.AppendLine(s); else Console.WriteLine(s); }
+
+    class Sec { public string Name; public uint VA, VSize, Raw, RawSize, Chr; }
+
+    static uint U32(byte[] b, long o) { return BitConverter.ToUInt32(b, (int)o); }
+    static ushort U16(byte[] b, long o) { return BitConverter.ToUInt16(b, (int)o); }
+
+    static long RvaToOff(List<Sec> secs, uint rva)
+    {
+        foreach (var s in secs)
+        {
+            uint span = Math.Max(s.VSize, s.RawSize);
+            if (rva >= s.VA && rva < s.VA + span && rva - s.VA < s.RawSize)
+                return (long)s.Raw + (rva - s.VA);
+        }
+        return -1;
+    }
+
+    static int FindFunc(uint[] beg, uint[] end, uint rva)
+    {
+        int lo = 0, hi = beg.Length - 1;
+        while (lo <= hi)
+        {
+            int m = (lo + hi) / 2;
+            if (rva < beg[m]) hi = m - 1;
+            else if (rva >= end[m]) lo = m + 1;
+            else return m;
+        }
+        return -1;
+    }
+
+    // Returns the index of the primary function (follows CHAININFO if rva is inside a cold fragment)
+    static int ResolvePrimary(byte[] img, List<Sec> secs, uint[] beg, uint[] end, uint[] unw, int idx)
+    {
+        for (int hop = 0; hop < 8; hop++)
+        {
+            uint u = unw[idx];
+            if ((u & 1) != 0) return idx; // legacy indirect form, not handled
+            long off = RvaToOff(secs, u);
+            if (off < 0) return idx;
+            int flags = img[off] >> 3;
+            if ((flags & 0x4) == 0) return idx; // not chained => this is the primary function
+            int count = img[off + 2];
+            long parent = off + 4 + (((count + 1) & ~1) * 2);
+            uint pBeg = U32(img, parent);
+            int pIdx = FindFunc(beg, end, pBeg);
+            if (pIdx < 0 || pIdx == idx) return idx;
+            idx = pIdx;
+        }
+        return idx;
+    }
+
+    public static int Run(string path, string[] names, bool apply, bool backup)
+    {
+        byte[] img = File.ReadAllBytes(path);
+        int pe = (int)U32(img, 0x3C);
+        if (U32(img, pe) != 0x4550) { P("Not a PE file."); return 1; }
+        int opt = pe + 24;
+        if (U16(img, opt) != 0x20B) { P("Only x64 (PE32+) is supported; x86 builds have no .pdata."); return 1; }
+        int nsec = U16(img, pe + 6);
+        int optSize = U16(img, pe + 20);
+        uint excRva = U32(img, opt + 0x70 + 3 * 8);
+        uint excSize = U32(img, opt + 0x70 + 3 * 8 + 4);
+
+        var secs = new List<Sec>();
+        int sh = opt + optSize;
+        for (int i = 0; i < nsec; i++)
+        {
+            int o = sh + i * 40;
+            var s = new Sec();
+            s.Name = Encoding.ASCII.GetString(img, o, 8).TrimEnd('\0');
+            s.VSize = U32(img, o + 8); s.VA = U32(img, o + 12);
+            s.RawSize = U32(img, o + 16); s.Raw = U32(img, o + 20);
+            s.Chr = U32(img, o + 36);
+            secs.Add(s);
+        }
+
+        long excOff = RvaToOff(secs, excRva);
+        if (excOff < 0 || excSize < 12) { P("No exception directory (.pdata) found."); return 1; }
+        int n = (int)(excSize / 12);
+        uint[] beg = new uint[n], end = new uint[n], unw = new uint[n];
+        for (int i = 0; i < n; i++)
+        {
+            long o = excOff + (long)i * 12;
+            beg[i] = U32(img, o); end[i] = U32(img, o + 4); unw[i] = U32(img, o + 8);
+        }
+        P("Runtime function entries: " + n);
+
+        // 1. Find function-name strings in non-code sections
+        var targets = new Dictionary<uint, string>();
+        foreach (string name in names)
+        {
+            byte[] needle = Encoding.ASCII.GetBytes(name + "\0");
+            int hits = 0;
+            foreach (var s in secs)
+            {
+                if ((s.Chr & 0x20000000) != 0) continue; // skip code sections
+                long a = s.Raw, b = (long)s.Raw + s.RawSize - needle.Length;
+                for (long i = a; i <= b; i++)
+                {
+                    if (img[i] != needle[0]) continue;
+                    bool ok = true;
+                    for (int k = 1; k < needle.Length; k++) if (img[i + k] != needle[k]) { ok = false; break; }
+                    if (!ok) continue;
+                    targets[s.VA + (uint)(i - a)] = name;
+                    hits++;
+                }
+            }
+            P("  String \"" + name + "\": " + hits + " location(s) in data");
+        }
+
+        // 2. Scan code for lea reg,[rip+disp32] pointing at those strings
+        var refs = new List<KeyValuePair<string, uint>>();
+        foreach (var s in secs)
+        {
+            if ((s.Chr & 0x20000000) == 0) continue;
+            long a = s.Raw, e = (long)s.Raw + s.RawSize - 8;
+            for (long i = a; i < e; i++)
+            {
+                byte b0 = img[i];
+                if ((b0 != 0x48 && b0 != 0x4C) || img[i + 1] != 0x8D || (img[i + 2] & 0xC7) != 0x05) continue;
+                int disp = BitConverter.ToInt32(img, (int)i + 3);
+                uint rva = s.VA + (uint)(i - a);
+                uint tgt = unchecked(rva + 7 + (uint)disp);
+                string nm;
+                if (targets.TryGetValue(tgt, out nm)) refs.Add(new KeyValuePair<string, uint>(nm, rva));
+            }
+        }
+
+        // 3. Map to function start via .pdata
+        int patched = 0, failed = 0;
+        foreach (string name in names)
+        {
+            var starts = new SortedDictionary<uint, int>();
+            foreach (var r in refs)
+            {
+                if (r.Key != name) continue;
+                int idx = FindFunc(beg, end, r.Value);
+                if (idx < 0) continue;
+                idx = ResolvePrimary(img, secs, beg, end, unw, idx);
+                starts[beg[idx]] = idx;
+            }
+            if (starts.Count == 0) { P("[-] " + name + ": no code reference found"); failed++; continue; }
+            if (starts.Count > 1)
+            {
+                P("[!] " + name + ": ambiguous (" + starts.Count + " functions), skipped:");
+                foreach (var kv in starts) P("      RVA 0x" + kv.Key.ToString("X"));
+                failed++; continue;
+            }
+            uint fb = 0; int fi = 0;
+            foreach (var kv in starts) { fb = kv.Key; fi = kv.Value; }
+            uint size = end[fi] - fb;
+            long off = RvaToOff(secs, fb);
+            var sb = new StringBuilder();
+            for (int k = 0; k < 8; k++) sb.Append(img[off + k].ToString("X2")).Append(' ');
+            bool already = img[off] == 0x31 && img[off + 1] == 0xC0 && img[off + 2] == 0xC3;
+            P("[+] " + name + ": function RVA 0x" + fb.ToString("X") + ", " + size + " bytes, file offset 0x" + off.ToString("X") + ", bytes: " + sb);
+            if (already) { P("    Already patched."); continue; }
+            if (size < 3) { P("    Function too short, skipped."); failed++; continue; }
+            if (apply)
+            {
+                string bak = path + ".bak";
+                if (backup && !File.Exists(bak)) { File.Copy(path, bak); P("    Backup created: " + bak); }
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
+                {
+                    fs.Seek(off, SeekOrigin.Begin);
+                    fs.Write(new byte[] { 0x31, 0xC0, 0xC3 }, 0, 3);
+                }
+                P("    Patched: xor eax, eax; ret");
+                patched++;
+            }
+        }
+        P("");
+        if (!apply) P("Dry run: nothing was changed. Add -Apply to patch.");
+        else P("Patched " + patched + " function(s), failed/skipped " + failed + ".");
+        return failed == 0 ? 0 : 2;
+    }
+}
+'@
+
+# x86 (PE32) variant. No .pdata on x86, so:
+#   - refs to the name strings come from the .reloc table (absolute addresses)
+#   - function start = nearest 16-byte aligned address preceded by int3 padding
+#   - "ret N" is read from the function's epilogues (thiscall/stdcall pop args in callee)
+#   - patch = xor eax,eax; ret [N]
+$script:PaidIconsPatcherX86Code = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+public static class PaidIconsPatcherX86
+{
+    public static bool Quiet;
+    public static StringBuilder Buffer = new StringBuilder();
+    static void P(string s) { if (Quiet) Buffer.AppendLine(s); else Console.WriteLine(s); }
+
+    class Sec { public string Name; public uint VA, VSize, Raw, RawSize, Chr; }
+
+    static uint U32(byte[] b, long o) { return BitConverter.ToUInt32(b, (int)o); }
+    static ushort U16(byte[] b, long o) { return BitConverter.ToUInt16(b, (int)o); }
+
+    static long RvaToOff(List<Sec> secs, uint rva)
+    {
+        foreach (var s in secs)
+        {
+            uint span = Math.Max(s.VSize, s.RawSize);
+            if (rva >= s.VA && rva < s.VA + span && rva - s.VA < s.RawSize)
+                return (long)s.Raw + (rva - s.VA);
+        }
+        return -1;
+    }
+    static Sec SecOfRva(List<Sec> secs, uint rva)
+    {
+        foreach (var s in secs) if (rva >= s.VA && rva < s.VA + s.RawSize) return s;
+        return null;
+    }
+    static string Hex(byte[] img, long off, int n)
+    {
+        var sb = new StringBuilder();
+        for (int k = 0; k < n && off + k < img.Length; k++) sb.Append(img[off + k].ToString("X2")).Append(' ');
+        return sb.ToString();
+    }
+
+    // Nearest function start before rva: 16-aligned, previous byte 0xCC, this byte not 0xCC, standard push ebp prologue.
+    static long FuncStart(byte[] img, List<Sec> secs, uint rva, out uint start)
+    {
+        start = 0;
+        Sec s = SecOfRva(secs, rva);
+        if (s == null) return -1;
+        uint p = rva & ~0xFu;
+        for (int guard = 0; guard < 0x800 && p >= s.VA + 16; guard++, p -= 16)
+        {
+            long o = (long)s.Raw + (p - s.VA);
+            if (img[o - 1] == 0xCC && img[o] != 0xCC)
+            {
+                if (img[o] == 0x55 && ((img[o + 1] == 0x89 && img[o + 2] == 0xE5) || (img[o + 1] == 0x8B && img[o + 2] == 0xEC)))
+                { start = p; return o; }
+                return -1; // nearest boundary is not a frame-pointer prologue: do not guess
+            }
+        }
+        return -1;
+    }
+
+    static bool PreRet(byte b)
+    {
+        return b == 0x5D || b == 0x5E || b == 0x5F || b == 0x5B || b == 0x59 || b == 0x5A || b == 0x58 || b == 0xC9;
+    }
+
+    static SortedSet<int> RetScan(byte[] img, long off, out uint size)
+    {
+        var rets = new SortedSet<int>();
+        long i = off;
+        long lim = Math.Min(img.Length - 4, off + 0x6000);
+        for (; i < lim; i++)
+        {
+            if (i > off + 3 && img[i] == 0xCC && img[i + 1] == 0xCC) break;
+            if (img[i] == 0xC3 && i > off && PreRet(img[i - 1])) rets.Add(0);
+            else if (img[i] == 0xC2 && i > off && PreRet(img[i - 1]))
+            {
+                int n = U16(img, i + 1);
+                if (n % 4 == 0 && n <= 0x100) rets.Add(n);
+            }
+        }
+        size = (uint)(i - off);
+        return rets;
+    }
+
+    public static int Run(string path, string[] names, bool apply)
+    {
+        byte[] img = File.ReadAllBytes(path);
+        int pe = (int)U32(img, 0x3C);
+        if (U32(img, pe) != 0x4550) { P("Not a PE file."); return 1; }
+        int opt = pe + 24;
+        if (U16(img, opt) != 0x10B) { P("Only x86 (PE32) is supported by this patcher."); return 1; }
+        uint imageBase = U32(img, opt + 28);
+        int nsec = U16(img, pe + 6);
+        int optSize = U16(img, pe + 20);
+        uint relRva = U32(img, opt + 96 + 5 * 8);
+        uint relSize = U32(img, opt + 96 + 5 * 8 + 4);
+
+        var secs = new List<Sec>();
+        int sh = opt + optSize;
+        for (int i = 0; i < nsec; i++)
+        {
+            int o = sh + i * 40;
+            var s = new Sec();
+            s.Name = Encoding.ASCII.GetString(img, o, 8).TrimEnd('\0');
+            s.VSize = U32(img, o + 8); s.VA = U32(img, o + 12);
+            s.RawSize = U32(img, o + 16); s.Raw = U32(img, o + 20);
+            s.Chr = U32(img, o + 36);
+            secs.Add(s);
+        }
+
+        // 1. name strings in non-code sections
+        var targets = new Dictionary<uint, string>();
+        foreach (string name in names)
+        {
+            byte[] needle = Encoding.ASCII.GetBytes(name + "\0");
+            int hits = 0;
+            foreach (var s in secs)
+            {
+                if ((s.Chr & 0x20000000) != 0) continue;
+                long a = s.Raw, b = (long)s.Raw + s.RawSize - needle.Length;
+                for (long i = a; i <= b; i++)
+                {
+                    if (img[i] != needle[0]) continue;
+                    bool ok = true;
+                    for (int k = 1; k < needle.Length; k++) if (img[i + k] != needle[k]) { ok = false; break; }
+                    if (!ok) continue;
+                    targets[s.VA + (uint)(i - s.Raw)] = name; hits++;
+                }
+            }
+            P("  String \"" + name + "\": " + hits + " location(s) in data");
+        }
+
+        // 2. absolute refs via .reloc (HIGHLOW); fallback: raw imm32 scan in code sections
+        var refs = new List<KeyValuePair<string, uint>>();
+        long relOff = relRva != 0 ? RvaToOff(secs, relRva) : -1;
+        if (relOff >= 0 && relSize > 0)
+        {
+            long p = relOff, endp = relOff + relSize;
+            while (p + 8 <= endp)
+            {
+                uint page = U32(img, p); uint bsz = U32(img, p + 4);
+                if (bsz < 8) break;
+                for (long q = p + 8; q + 2 <= p + bsz; q += 2)
+                {
+                    ushort e = U16(img, q);
+                    if ((e >> 12) != 3) continue;
+                    uint rva = page + (uint)(e & 0xFFF);
+                    long fo = RvaToOff(secs, rva);
+                    if (fo < 0 || fo + 4 > img.Length) continue;
+                    uint val = U32(img, fo);
+                    string nm;
+                    if (val >= imageBase && targets.TryGetValue(val - imageBase, out nm))
+                    {
+                        Sec sc = SecOfRva(secs, rva);
+                        if (sc != null && (sc.Chr & 0x20000000) != 0) refs.Add(new KeyValuePair<string, uint>(nm, rva));
+                    }
+                }
+                p += bsz;
+            }
+        }
+        if (refs.Count == 0)
+        {
+            foreach (var s in secs)
+            {
+                if ((s.Chr & 0x20000000) == 0) continue;
+                for (long i = s.Raw; i + 4 <= (long)s.Raw + s.RawSize; i++)
+                {
+                    uint val = U32(img, i);
+                    string nm;
+                    if (val >= imageBase && targets.TryGetValue(val - imageBase, out nm))
+                        refs.Add(new KeyValuePair<string, uint>(nm, s.VA + (uint)(i - s.Raw)));
+                }
+            }
+        }
+
+        // 3. function start + ret N, then patch
+        int patched = 0, failed = 0;
+        var done = new HashSet<long>();
+        foreach (string name in names)
+        {
+            var starts = new SortedDictionary<uint, long>();
+            foreach (var r in refs)
+            {
+                if (r.Key != name) continue;
+                uint st; long fo = FuncStart(img, secs, r.Value, out st);
+                if (fo >= 0) starts[st] = fo;
+                else { starts[0xFFFFFFFF - r.Value] = -1; } // unresolved ref counts as ambiguity
+            }
+            if (starts.Count == 0) { P("[-] " + name + ": no code reference found"); failed++; continue; }
+            if (starts.Count > 1) { P("[!] " + name + ": ambiguous (" + starts.Count + " candidates), skipped"); failed++; continue; }
+            uint fb = 0; long off = -1;
+            foreach (var kv in starts) { fb = kv.Key; off = kv.Value; }
+            if (off < 0) { P("[!] " + name + ": function start not recognized, skipped"); failed++; continue; }
+            uint size;
+            var rets = RetScan(img, off, out size);
+            P("[+] " + name + ": function RVA 0x" + fb.ToString("X") + ", ~" + size + " bytes, file offset 0x" + off.ToString("X") + ", bytes: " + Hex(img, off, 8));
+            if (rets.Count != 1) { P("    cannot determine ret N safely (" + rets.Count + " variants), skipped"); failed++; continue; }
+            int N = 0; foreach (int n in rets) N = n;
+            byte[] patch = N == 0 ? new byte[] { 0x31, 0xC0, 0xC3 }
+                                  : new byte[] { 0x31, 0xC0, 0xC2, (byte)(N & 0xFF), (byte)(N >> 8) };
+            bool already = true;
+            for (int k = 0; k < patch.Length; k++) if (img[off + k] != patch[k]) already = false;
+            if (already || done.Contains(off)) { P("    Already patched."); continue; }
+            if (size < patch.Length) { P("    Function too short, skipped."); failed++; continue; }
+            if (apply)
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
+                {
+                    fs.Seek(off, SeekOrigin.Begin);
+                    fs.Write(patch, 0, patch.Length);
+                }
+                done.Add(off);
+                P("    Patched: xor eax, eax; ret" + (N == 0 ? "" : " " + N));
+                patched++;
+            }
+        }
+        P("");
+        P("Patched " + patched + " function(s), failed/skipped " + failed + ".");
+        return failed == 0 ? 0 : 2;
+    }
+}
+'@
+
+function Test-PeIsX86 {
+    param([string]$Path)
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $r = New-Object IO.BinaryReader($fs)
+        $fs.Seek(0x3C, 0) | Out-Null
+        $pe = $r.ReadUInt32()
+        $fs.Seek($pe + 24, 0) | Out-Null
+        return ($r.ReadUInt16() -eq 0x10B)
+    } finally { $fs.Close() }
+}
+
+function Disable-PaidIcons {
+    param([string]$Path, [string[]]$Functions = @(
+        "StartDownloadingPaidIcons", "DownloadAllPaidIcons", "OnLocallyPaidIconsLoaded",
+        "OutdatedUpgradeBubble.Show", "OutdatedUpgradeBubble.ShowNoAU"))
+
+    if (Test-PeIsX86 -Path $Path) {
+        # x86 target: pure file patching, PowerShell bitness does not matter
+        if (-not ([System.Management.Automation.PSTypeName]'PaidIconsPatcherX86').Type) {
+            Add-Type -TypeDefinition $script:PaidIconsPatcherX86Code -Language CSharp
+        }
+        [PaidIconsPatcherX86]::Quiet = $true
+        [void][PaidIconsPatcherX86]::Buffer.Clear()
+        $rc = [PaidIconsPatcherX86]::Run($Path, $Functions, $true)
+        $details = [PaidIconsPatcherX86]::Buffer.ToString()
+    } else {
+        if (-not [Environment]::Is64BitProcess) { Write-Host "  Skipped code patch: 64-bit PowerShell is required." -ForegroundColor Yellow; return }
+        if (-not ([System.Management.Automation.PSTypeName]'PaidIconsPatcher').Type) {
+            Add-Type -TypeDefinition $script:PaidIconsPatcherCode -Language CSharp
+        }
+        [PaidIconsPatcher]::Quiet = $true
+        [void][PaidIconsPatcher]::Buffer.Clear()
+        $rc = [PaidIconsPatcher]::Run($Path, $Functions, $true, $false)
+        $details = [PaidIconsPatcher]::Buffer.ToString()
+    }
+    if ($rc -eq 0) {
+        Write-Host "  Patched: Sidebar Ad Icons, Outdated Browser Update Prompt" -ForegroundColor DarkGray
+    } else {
+        Write-Host "  Warning: Code patch incomplete (exit $rc). Details:" -ForegroundColor Yellow
+        Write-Host $details -ForegroundColor DarkGray
+    }
+}
+
+Write-Host "Patching browser.dll..." -ForegroundColor Cyan
+Get-ChildItem $installDir -Filter "browser.dll" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+    $dllPath = $_.FullName
+    try {
+        $patchedFeatures = Set-FeatureDefaults -Path $dllPath -Disable @("OutdatedBuildDetector") -Hide @("CocCocAskAi", "OutdatedBuildDetector")
+        if ($patchedFeatures) { Write-Host "  Patched features: $($patchedFeatures -join ', ')" -ForegroundColor DarkGray }
+        Disable-PaidIcons -Path $dllPath
+    } catch {
+        Write-Host "Warning: patch failed for ${dllPath}: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+
+Write-Host "Suppressing outdated-browser update notification..." -ForegroundColor Cyan
+$verDir = Get-ChildItem $installDir -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+$runningVersion = if ($verDir) { $verDir.Name } else { $version }
+Set-UpdateClientsVersion -Version $runningVersion
+
 Write-Host "Applying registry tweaks..." -ForegroundColor Cyan
 try {
     $regFile = Join-Path $tempRoot "debloat.reg"
@@ -275,23 +895,20 @@ try {
     Write-Host "Skipped registry tweaks: $($_.Exception.Message)" -ForegroundColor DarkGray
 }
 
+# Unlock uBlock Origin Lite: remove managed policy (read-only, locks the dashboard).
+# Done here so it also works if the remote .reg still contains the policy block,
+# and so machines installed with an older version get unlocked on re-run.
+$ubolId = "ddkjiahejlhfcafbddmgiahcphecmpfh"
+foreach ($hive in @("HKLM", "HKCU")) {
+    Remove-Item "${hive}:\SOFTWARE\Policies\CocCoc\3rdparty\extensions\$ubolId" -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 $browserExe = Get-ChildItem $installDir -Filter "browser.exe" -Recurse -ErrorAction SilentlyContinue |
     Select-Object -First 1
 
 if ($browserExe) {
     $browserPath = $browserExe.FullName
     Write-Host "Creating shortcuts..." -ForegroundColor Cyan
-
-    @(
-        [Environment]::GetFolderPath("Desktop"),
-        [Environment]::GetFolderPath("CommonDesktopDirectory"),
-        [Environment]::GetFolderPath("Programs"),
-        [Environment]::GetFolderPath("CommonPrograms")
-    ) | Sort-Object -Unique | ForEach-Object {
-        if (Test-Path $_) {
-            Get-ChildItem "$_\Cốc Cốc.lnk" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-        }
-    }
 
     @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("CommonPrograms")) | ForEach-Object {
         if (-not (Test-Path $_)) { return }
@@ -301,13 +918,12 @@ if ($browserExe) {
 
         $lnk = $shell.CreateShortcut($tempLnk)
         $lnk.TargetPath   = $browserPath
-        $lnk.Arguments    = "--no-first-run --no-default-browser-check --disable-features=OutdatedBuildDetector,CocCocAskAi,ExtensionManifestV2Unsupported,ExtensionManifestV2Disabled --profile-directory=Default"
         $lnk.IconLocation = "$browserPath,0"
         $lnk.Save()
         [System.Runtime.Interopservices.Marshal]::ReleaseComObject($shell) | Out-Null
 
         if (Test-Path $tempLnk) {
-            Rename-Item $tempLnk $finalLnk -Force -ErrorAction SilentlyContinue
+            Move-Item $tempLnk $finalLnk -Force -ErrorAction SilentlyContinue
         }
         Remove-Item $tempLnk -ErrorAction SilentlyContinue
     }
@@ -315,7 +931,27 @@ if ($browserExe) {
     Write-Host "Warning: browser.exe not found in $installDir" -ForegroundColor Yellow
 }
 
-Write-Host "Disabling built-in Adblock" -ForegroundColor Cyan
+# ====================================================================
+# uBOL soft defaults (user can change everything afterwards).
+# Writes uBOL's storage.local (LevelDB) straight into the profile before the
+# browser's first launch: rulesets (incl. vie-1 + coc-coc-savior), show blocked
+# count, strict block, popup block, Complete mode. No policy, nothing locked.
+# Only if the folder does not exist yet, so re-running (update) never
+# overwrites the user's own settings.
+# ====================================================================
+$ubolStorageDir = "$env:LOCALAPPDATA\CocCoc\Browser\User Data\Default\Local Extension Settings\$ubolId"
+if (-not (Test-Path $ubolStorageDir) -and -not (Get-Process browser -ErrorAction SilentlyContinue)) {
+    try {
+        New-Item -ItemType Directory -Path $ubolStorageDir -Force | Out-Null
+        [IO.File]::WriteAllBytes("$ubolStorageDir\000003.log", [Convert]::FromBase64String('yQ2/QwgJAQEAAAAAAAAACgAAAAERZGVmYXVsdFJ1bGVzZXRJZHNRWyJ1YmxvY2stZmlsdGVycyIsImVhc3lsaXN0IiwiZWFzeXByaXZhY3kiLCJwZ2wiLCJ1YmxvY2stYmFkd2FyZSIsInVybGhhdXMtZnVsbCJdARRmaWx0ZXJpbmdNb2RlRGV0YWlsczt7ImJhc2ljIjpbXSwiY29tcGxldGUiOlsiYWxsLXVybHMiXSwibm9uZSI6W10sIm9wdGltYWwiOltdfQEYaW1wb3J0ZWRGaWx0ZXJzLmRuclJ1bGVzowRbeyJhY3Rpb24iOnsidHlwZSI6ImJsb2NrIn0sImNvbmRpdGlvbiI6eyJyZXF1ZXN0RG9tYWlucyI6WyJhZmRrLmNvY2NvYy5jb20iLCJhZmwuY29jY29jLmNvbSIsImJyb3dzZXItaW1hZ2VzLmNvY2NvYy5jb20iLCJjZG4tcWMuY29jY29jLmNvbSIsImNkbi5jb2Njb2MuY29tIiwiY29jY29jLnRlbGVtZXRyeS5leWVvLmNvbSIsIm1ldHJpY3MuY29jY29jLmNvbSIsIm5ldy10YWIuY29jY29jLmNvbSIsInFjLXN0YXRpYy5jb2Njb2MuY29tIiwicWMuY29jY29jLmNvbSIsInFjY29jY29jbWVkaWEudm4iLCJzYWZlLmNvY2NvYy5jb20iLCJ1cGRhdGUuY29jY29jLmNvbSIsInZpZGVvLmNvbWVkaWEuY29jY29jLmNvbSJdfSwicHJpb3JpdHkiOjEwfSx7ImFjdGlvbiI6eyJ0eXBlIjoiYmxvY2sifSwiY29uZGl0aW9uIjp7InVybEZpbHRlciI6Inx8Y29jY29jLmNvbS9sb2deIn0sInByaW9yaXR5IjoxMH0seyJhY3Rpb24iOnsidHlwZSI6ImJsb2NrIn0sImNvbmRpdGlvbiI6eyJ1cmxGaWx0ZXIiOiJ8fGNvY2NvYy5jb20vd2ViaHBeIn0sInByaW9yaXR5IjoxMH1dARtpbXBvcnRlZEZpbHRlcnMudXNlclNjcmlwdHMZeyJJU09MQVRFRCI6W10sIk1BSU4iOltdfQEVcGVybWlzc2lvbnMuaG9zdG5hbWVzDFsiYWxsLXVybHMiXQENcnVsZXNldENvbmZpZ7gCeyJhdXRvUmVsb2FkIjp0cnVlLCJkZXZlbG9wZXJNb2RlIjpmYWxzZSwiZW5hYmxlZFJ1bGVzZXRzIjpbInVibG9jay1maWx0ZXJzIiwiZWFzeWxpc3QiLCJlYXN5cHJpdmFjeSIsInBnbCIsInZpZS0xIiwiaHR0cHM6Ly9maWx0ZXJzLmJpYmljYS5uZXQvY29jLWNvYy1zYXZpb3IudHh0Il0sImhhc0Jyb2FkSG9zdFBlcm1pc3Npb25zIjp0cnVlLCJwb3B1cEJsb2NrTW9kZSI6dHJ1ZSwic2hvd0Jsb2NrZWRDb3VudCI6dHJ1ZSwic3RyaWN0QmxvY2tNb2RlIjp0cnVlLCJ1c2VyU2NyaXB0cyI6ZmFsc2UsInZlcnNpb24iOiIyMDI2LjEyMDQuMjAzOCJ9ARFydWxlc2V0cy5pbXBvcnRlZP8CW3siZW5hYmxlZCI6dHJ1ZSwiZXhwaXJlcyI6NywiZmlsdGVycyI6eyJhY2NlcHRlZCI6MTksInJlamVjdGVkIjowLCJ0b3RhbCI6MTl9LCJncm91cCI6ImltcG9ydGVkIiwiaG9tZVVSTCI6Imh0dHBzOi8vcmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbS9iaWJpY2Fkb3RuZXQvdWJsb2NrLWZpbHRlcnMvbWFpbi9jb2MtY29jLXNhdmlvci50eHQiLCJpZCI6Imh0dHBzOi8vZmlsdGVycy5iaWJpY2EubmV0L2NvYy1jb2Mtc2F2aW9yLnR4dCIsIm5hbWUiOiJD4buRYyBD4buRYyBTYXZpb3IgcG9wdXAvYWRzIiwicnVsZXMiOnsicGxhaW4iOjMsInJlZ2V4IjowLCJ0b3RhbCI6M30sInRpbWUiOnsiYWRkZWQiOjE3OTY3OTE3MzQ3MDIsInVwZGF0ZWQiOjE3OTY3OTE3MzUzNjd9fV0BSHJ1bGVzZXRzLmltcG9ydGVkLmNvbXBpbGVkLmh0dHBzOi8vZmlsdGVycy5iaWJpY2EubmV0L2NvYy1jb2Mtc2F2aW9yLnR4dLgEIlMxNEVEQVRBL2x6NF8xIDwoJypzaXplLGktICcqZGF0YUYmIHYqIER2KiAsdiogMSgxLCAufkJtM1p3bTw4Kl1RbjM+WUB7MD9ofkJEMnZHRD1rKEhARjIoSCwyOnM7PUF7T198MGVQcW1BZG5mR0JjZkg5bUZCR2pDdEdmR0JCYiowMFg+e0ZCbH5OSjNXdFBHRWtVOnVEeSdILDJITE9GQkZPO3cye2VqKz10TXo+Rjw9bG4xfm1ebUFSWW51RDJQamwxMj1ER0JNVkBCRDVSTygxMkdudURSU1UoJjZVWXpFQ0FvR0JJVEAxRWxVOnVEWW80fDAzRWktQjlXPDRFciQmb0EsdjZdRG5SUV9Cc0pVR2w+LSgmRk1ZXkdCSERaW0QkP3o+RjFtPlE1OW1PZTJHZWdiJ0xHYmlBWnFJKSZ6Z2IuJiRHXUJEbHtXV0YwZn5AQicrZlFDNjBAVSpfSUluQShtaG41bX5DZjJ7Y3lxOG8rWmJFakJ1WEYnazJRQ1Z9N15Hdzg0YkU5aS1wJnJoKVtEK0o2PEF1UmooMTtaU19CZGYoR0NeX2YuQkdfcycmKCZHUkNKNmI+JixxajBWVjw3PyZeKWpHRThSPydGP31idDE2MnNKQ1Jbc0cmQkt4akYwXjxvaCdnb0s1QjJoLSZmaTA1RU13SW89Pk1lfDV8VmVIRzssR01FRUt1OCR2eEpORStrPmBCJFI3MUV6e1dXRic1JENCUll+QkR6a2IpIgEac2FuZGJveEZpbHRlcnMudXNlclNjcmlwdHMZeyJJU09MQVRFRCI6W10sIk1BSU4iOltdfQEQdXNlckRuclJ1bGVDb3VudAEz'))
+        [IO.File]::WriteAllBytes("$ubolStorageDir\MANIFEST-000001", [Convert]::FromBase64String('cEXVcSQAAQEabGV2ZWxkYi5CeXRld2lzZUNvbXBhcmF0b3ICAwkAAwQECg=='))
+        [IO.File]::WriteAllBytes("$ubolStorageDir\CURRENT", [Text.Encoding]::ASCII.GetBytes("MANIFEST-000001`n"))
+    } catch {
+        Remove-Item $ubolStorageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host "Disabling built-in Adblock..." -ForegroundColor Cyan
 $prefsDir = "$env:LOCALAPPDATA\CocCoc\Browser\User Data\Default"
 $prefsPath = Join-Path $prefsDir "Preferences"
 
@@ -323,10 +959,15 @@ if (!(Test-Path $prefsDir)) {
     New-Item -ItemType Directory -Path $prefsDir -Force | Out-Null
 }
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+if (Test-Path $prefsPath) {
+    Copy-Item $prefsPath "$prefsPath.coccoc-install.bak" -Force -ErrorAction SilentlyContinue
+}
 $prefs = if (Test-Path $prefsPath) {
     try {
         Get-Content $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
+        Write-Host "  Warning: could not parse Preferences, starting from empty settings (backup: Preferences.coccoc-install.bak)." -ForegroundColor Yellow
         New-Object PSObject
     }
 } else {
@@ -359,6 +1000,13 @@ if ($null -eq $prefs.browser.pin_split_tab_button) {
     $prefs.browser.pin_split_tab_button = $false
 }
 
+# Equivalent to --no-default-browser-check
+if ($null -eq $prefs.browser.check_default_browser) {
+    $prefs.browser | Add-Member -NotePropertyName "check_default_browser" -NotePropertyValue $false -Force
+} else {
+    $prefs.browser.check_default_browser = $false
+}
+
 if ($null -eq $prefs.side_panel) { $prefs | Add-Member -NotePropertyName "side_panel" -NotePropertyValue (New-Object PSObject) }
 if ($null -eq $prefs.side_panel.coccoc_sidebar_docking_mode) {
     $prefs.side_panel | Add-Member -NotePropertyName "coccoc_sidebar_docking_mode" -NotePropertyValue $false -Force
@@ -366,14 +1014,18 @@ if ($null -eq $prefs.side_panel.coccoc_sidebar_docking_mode) {
     $prefs.side_panel.coccoc_sidebar_docking_mode = $false
 }
 
-$newPrefsJson = $prefs | ConvertTo-Json -Depth 20 -Compress
-[System.IO.File]::WriteAllText($prefsPath, $newPrefsJson, [System.Text.Encoding]::UTF8)
+$newPrefsJson = $prefs | ConvertTo-Json -Depth 100 -Compress
+[System.IO.File]::WriteAllText($prefsPath, $newPrefsJson, $utf8NoBom)
+
+# Equivalent to --no-first-run: Chromium skips first-run if a "First Run" file exists in User Data
+$firstRunPath = Join-Path (Split-Path $prefsDir) "First Run"
+if (!(Test-Path $firstRunPath)) { New-Item -ItemType File -Path $firstRunPath -Force | Out-Null }
 
 # Reset Sidebar Ad Icons if it exists
 $adIconsPath = Join-Path $prefsDir "Sidebar\Ad Icons"
 if (Test-Path $adIconsPath) {
-    Write-Host "Sidebar Ad Icons file found. Resetting it to empty..." -ForegroundColor Yellow
-    [System.IO.File]::WriteAllText($adIconsPath, "")
+    Write-Host "Sidebar Ad Icons file found. Removing it..." -ForegroundColor Yellow
+    Remove-Item $adIconsPath -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "Disabling Cốc Cốc auto-launch on Windows startup..." -ForegroundColor Cyan
@@ -382,10 +1034,14 @@ $localStateDir = Split-Path $localStatePath
 if (!(Test-Path $localStateDir)) {
     New-Item -ItemType Directory -Path $localStateDir -Force | Out-Null
 }
+if (Test-Path $localStatePath) {
+    Copy-Item $localStatePath "$localStatePath.coccoc-install.bak" -Force -ErrorAction SilentlyContinue
+}
 $localState = if (Test-Path $localStatePath) {
     try {
         Get-Content $localStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
+        Write-Host "  Warning: could not parse Local State, starting from empty settings (backup: Local State.coccoc-install.bak)." -ForegroundColor Yellow
         New-Object PSObject
     }
 } else {
@@ -403,13 +1059,10 @@ if ($null -eq $localState.launch_on_login.foreground.enabled) {
 } else {
     $localState.launch_on_login.foreground.enabled = $false
 }
-$newLocalStateJson = $localState | ConvertTo-Json -Depth 20 -Compress
-[System.IO.File]::WriteAllText($localStatePath, $newLocalStateJson, [System.Text.Encoding]::UTF8)
+$newLocalStateJson = $localState | ConvertTo-Json -Depth 100 -Compress
+[System.IO.File]::WriteAllText($localStatePath, $newLocalStateJson, $utf8NoBom)
 
 Remove-Item $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
-
-Write-Host "`nRestarting Explorer..." -ForegroundColor Cyan
-Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
 
 Write-Host "`nCốc Cốc $version ($useArch) installed!" -BackgroundColor DarkGreen
 
