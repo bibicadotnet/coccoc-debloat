@@ -13,12 +13,12 @@ Mục tiêu: làm sạch các thành phần không cần thiết, tối ưu hi�
 | Quảng cáo Sidebar (`Sidebar Ad Icons`) | Đã tắt |
 | Cốc Cốc built-in adblock | Đã tắt |
 | Side Panel & Split View | Đã tắt |
-| **Passwords Manager** | Đã tắt |
+| Passwords Manager | Đã tắt |
 | Extension Tab mới (New Tab) | Thay thế bằng trang trắng sạch không quảng cáo |
-| Extension **Google Search Clean** | Tự động cài đặt, thay thế tìm kiếm mặc định sang Google (chế độ Web, lọc AI Overview & URL tracking) |
-| Extension **uBlock Origin Lite** | Thay thế Cốc Cốc built-in adblock; cấu hình sẵn chế độ lọc **Complete**, bật sẵn danh sách **vn: ABPVN List**, chặn quảng cáo/popup của Cốc Cốc Savior và telemetry |
+| Extension Google Search Clean | Tự động cài đặt, thay thế tìm kiếm mặc định sang Google (chế độ Web, lọc AI Overview & URL tracking) |
+| Extension uBlock Origin Lite | Thay thế Cốc Cốc built-in adblock, cấu hình chế độ lọc mặc định `Complete`, bật sẵn danh sách `vn: ABPVN List`, luôn thêm vào danh sách chặn quảng cáo/popup của Cốc Cốc Savior |
 | `CocCocCrashHandler` (tiến trình nền) | Không cài |
-| `CocCocUpdate` (tự động cập nhật) | Không cài; tự động chặn hộp thoại báo trình duyệt quá cũ (`OutdatedUpgradeBubble`) |
+| `CocCocUpdate` (tự động cập nhật) | Không cài, tự động chặn hộp thoại báo trình duyệt quá cũ (`OutdatedUpgradeBubble`) |
 | Tự động khởi động cùng Windows | Đã tắt |
 | Gửi dữ liệu về máy chủ Google/Cốc Cốc | Hầu hết đã bị vô hiệu hóa |
 | Quyền riêng tư | Thiết lập ở mức cao:<br> - Tắt cookie bên thứ ba<br> - Tắt thông báo<br> - Tắt định vị & cảm biến chuyển động<br> - Có thể cài thêm Canvas Blocker nếu muốn tăng cường ẩn danh |
