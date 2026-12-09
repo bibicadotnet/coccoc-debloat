@@ -47,14 +47,14 @@ irm https://go.bibica.net/coccoc | iex
 
 Cốc Cốc Savior là công cụ tải video rất mạnh được Cốc Cốc duy trì nhiều năm, nhưng thi thoảng hiện một số popup/quảng cáo gây phiền.
 
-- **Mặc định trên bản cài mới:** Script đã tự động tích hợp sẵn bộ lọc này vào **uBlock Origin Lite** ngay từ lần khởi chạy đầu tiên.
-- **Nếu dùng profile cũ:** Bạn có thể mở Dashboard của uBlock Origin Lite → tab **Filter lists** → Import thêm đường dẫn sau:
+- **Mặc định trên bản cài mới:** Script đã tự động tích hợp sẵn bộ lọc này vào **uBlock Origin Lite** ngay từ lần khởi chạy đầu tiên và kiểm tra ở tất cả các lần cài đặt sau đó
+- **Thêm thủ công:** mở Dashboard của uBlock Origin Lite → tab **Filter lists** → Import thêm đường dẫn sau:
 
 ```text
 https://filters.bibica.net/coc-coc-savior.txt
 ```
 
-- Hoặc thêm thủ công 4 rule vào mục **Custom filters**:
+- Hoặc thêm 4 rule vào mục **Custom filters**:
 
 ```text
 ##savior-host
