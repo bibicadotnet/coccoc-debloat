@@ -199,7 +199,7 @@ Windows Registry Editor Version 5.00
 "disableFirstRunPage"=dword:00000001
 "noFiltering"="[]"
 "disabledFeatures"="[]"
-"rulesets"="[\"+default\", \"+vie-1\"]"
+"rulesets"="[\"+vie-1\"]"
 
 ; KHÔNG DÙNG (ghi chú)
 ; "SavingBrowserHistoryDisabled"=dword:00000001
