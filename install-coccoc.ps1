@@ -865,6 +865,347 @@ function Disable-PaidIcons {
     }
 }
 
+$script:AdblockUiPatcherCode = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+public static class AdblockUiPatcher
+{
+    public static bool Quiet;
+    public static StringBuilder Buffer = new StringBuilder();
+    static void P(string s) { if (Quiet) Buffer.AppendLine(s); else Console.WriteLine(s); }
+
+    class Sec { public string Name; public uint VA, VSize, Raw, RawSize, Chr; }
+
+    static uint U32(byte[] b, long o) { return BitConverter.ToUInt32(b, (int)o); }
+    static ushort U16(byte[] b, long o) { return BitConverter.ToUInt16(b, (int)o); }
+
+    static string Hex(byte[] img, long off, int n)
+    {
+        var sb = new StringBuilder();
+        for (int k = 0; k < n && off + k < img.Length; k++) sb.Append(img[off + k].ToString("X2")).Append(' ');
+        return sb.ToString().TrimEnd();
+    }
+
+    static bool Match(byte[] img, long off, params byte[] pat)
+    {
+        if (off < 0 || off + pat.Length > img.Length) return false;
+        for (int i = 0; i < pat.Length; i++) if (img[off + i] != pat[i]) return false;
+        return true;
+    }
+
+    static byte[] Cat(params byte[][] parts)
+    {
+        var l = new List<byte>();
+        foreach (var p in parts) l.AddRange(p);
+        return l.ToArray();
+    }
+
+    public static int Run(string path, string name, bool apply, bool restore)
+    {
+        byte[] img = File.ReadAllBytes(path);
+        int pe = (int)U32(img, 0x3C);
+        if (U32(img, pe) != 0x4550) { P("Not a PE file."); return 1; }
+        int opt = pe + 24;
+        if (U16(img, opt) != 0x20B) { P("Only x64 (PE32+) is supported."); return 1; }
+        int nsec = U16(img, pe + 6);
+        int optSize = U16(img, pe + 20);
+        var secs = new List<Sec>();
+        int sh = opt + optSize;
+        for (int i = 0; i < nsec; i++)
+        {
+            int o = sh + i * 40;
+            var s = new Sec();
+            s.Name = Encoding.ASCII.GetString(img, o, 8).TrimEnd('\0');
+            s.VSize = U32(img, o + 8); s.VA = U32(img, o + 12);
+            s.RawSize = U32(img, o + 16); s.Raw = U32(img, o + 20);
+            s.Chr = U32(img, o + 36);
+            secs.Add(s);
+        }
+
+        byte[] needle = Encoding.ASCII.GetBytes(name + "\0");
+        var targets = new HashSet<uint>();
+        foreach (var s in secs)
+        {
+            if ((s.Chr & 0x20000000) != 0) continue;
+            long a = s.Raw, b = (long)s.Raw + s.RawSize - needle.Length;
+            for (long i = a; i <= b; i++)
+            {
+                if (img[i] != needle[0]) continue;
+                bool ok = true;
+                for (int k = 1; k < needle.Length; k++) if (img[i + k] != needle[k]) { ok = false; break; }
+                if (ok) targets.Add(s.VA + (uint)(i - a));
+            }
+        }
+        P("String \"" + name + "\": " + targets.Count + " location(s) in data");
+
+        byte len = (byte)name.Length;
+        byte[] keyLen = new byte[] { 0x48, 0xC7, 0x42, 0x08, len, 0x00, 0x00, 0x00 };
+        byte[] leaPre = new byte[] { 0x48, 0x8D, 0xBC, 0x24 };
+
+        var regions = new List<long>();
+        foreach (var s in secs)
+        {
+            if ((s.Chr & 0x20000000) == 0) continue;
+            long a = s.Raw, e = (long)s.Raw + s.RawSize - 8;
+            for (long i = a; i < e; i++)
+            {
+                byte b0 = img[i];
+                if ((b0 != 0x48 && b0 != 0x4C) || img[i + 1] != 0x8D || (img[i + 2] & 0xC7) != 0x05) continue;
+                int disp = BitConverter.ToInt32(img, (int)i + 3);
+                uint rva = s.VA + (uint)(i - a);
+                uint tgt = unchecked(rva + 7 + (uint)disp);
+                if (!targets.Contains(tgt)) continue;
+                P("lea at RVA 0x" + rva.ToString("X") + " (file off 0x" + i.ToString("X") + ")");
+
+                long found = -1;
+                for (long p = i + 7; p < i + 48; p++)
+                {
+                    if (!Match(img, p, keyLen)) continue;
+                    long r = p + keyLen.Length;
+                    bool orig = (img[r] == 0xB0 && (img[r + 1] == 0x00 || img[r + 1] == 0x01))
+                                && Match(img, r + 2, leaPre) && Match(img, r + 10, 0x88, 0x07, 0x88, 0x47, 0x18);
+                    bool patched = Match(img, r, leaPre) && Match(img, r + 8, 0xC6, 0x07, 0x00, 0xC6, 0x47, 0x18, 0x01);
+                    if (orig || patched) { found = r; break; }
+                }
+                if (found < 0) { P("  [!] signature mismatch (different build?). Bytes: " + Hex(img, i, 56)); continue; }
+                P("  [+] 15-byte region at RVA 0x" + (s.VA + (uint)(found - a)).ToString("X") + " (file off 0x" + found.ToString("X") + ")");
+                P("      current: " + Hex(img, found, 15));
+                regions.Add(found);
+            }
+        }
+
+        if (regions.Count == 0) { P("No patch location found."); return 2; }
+        if (regions.Count > 1) { P("Ambiguous (" + regions.Count + " locations), not patched."); return 2; }
+
+        long off = regions[0];
+        bool isPatched = Match(img, off, leaPre);
+        byte[] lea, wantBytes;
+        if (isPatched) lea = new byte[] { img[off], img[off + 1], img[off + 2], img[off + 3], img[off + 4], img[off + 5], img[off + 6], img[off + 7] };
+        else lea = new byte[] { img[off + 2], img[off + 3], img[off + 4], img[off + 5], img[off + 6], img[off + 7], img[off + 8], img[off + 9] };
+
+        byte[] origBytes = Cat(new byte[] { 0xB0, 0x01 }, lea, new byte[] { 0x88, 0x07, 0x88, 0x47, 0x18 });
+        byte[] newBytes  = Cat(lea, new byte[] { 0xC6, 0x07, 0x00, 0xC6, 0x47, 0x18, 0x01 });
+        wantBytes = restore ? origBytes : newBytes;
+
+        if (Match(img, off, wantBytes)) { P("Already patched."); return 0; }
+
+        P("      writing: " + Hex(wantBytes, 0, 15) + (restore ? "   (restore original)" : "   (isAdblockFeatureEnabled = false, type tag kept)"));
+        if (!apply) { P(""); P("Dry run: nothing changed."); return 0; }
+
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
+        {
+            fs.Seek(off, SeekOrigin.Begin);
+            fs.Write(wantBytes, 0, wantBytes.Length);
+        }
+        P("PATCHED: " + (restore ? "restored original" : name + " -> false"));
+        return 0;
+    }
+}
+'@
+
+$script:AdblockUiPatcherX86Code = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+public static class AdblockUiPatcherX86
+{
+    public static bool Quiet;
+    public static bool Backup;
+    public static StringBuilder Buffer = new StringBuilder();
+    static void P(string s) { if (Quiet) Buffer.AppendLine(s); else Console.WriteLine(s); }
+
+    class Sec { public string Name; public uint VA, VSize, Raw, RawSize, Chr; }
+
+    static uint U32(byte[] b, long o) { return BitConverter.ToUInt32(b, (int)o); }
+    static ushort U16(byte[] b, long o) { return BitConverter.ToUInt16(b, (int)o); }
+
+    static long RvaToOff(List<Sec> secs, uint rva)
+    {
+        foreach (var s in secs)
+        {
+            uint span = Math.Max(s.VSize, s.RawSize);
+            if (rva >= s.VA && rva < s.VA + span && rva - s.VA < s.RawSize)
+                return (long)s.Raw + (rva - s.VA);
+        }
+        return -1;
+    }
+    static Sec SecOfRva(List<Sec> secs, uint rva)
+    {
+        foreach (var s in secs) if (rva >= s.VA && rva < s.VA + s.RawSize) return s;
+        return null;
+    }
+    static string Hex(byte[] img, long off, int n)
+    {
+        var sb = new StringBuilder();
+        for (int k = 0; k < n && off + k < img.Length; k++) sb.Append(img[off + k].ToString("X2")).Append(' ');
+        return sb.ToString().TrimEnd();
+    }
+
+    // Patch: AddBoolean(name_ptr, len, value) is called as  6A vv | 6A len | 68 <imm32 ptr> | E8 call.
+    // Changing the push imm8 value from 1 to 0 sets the feature flag to false.
+    public static int Run(string path, string name, bool apply, bool restore)
+    {
+        byte[] img = File.ReadAllBytes(path);
+        int pe = (int)U32(img, 0x3C);
+        if (U32(img, pe) != 0x4550) { P("Not a PE file."); return 1; }
+        int opt = pe + 24;
+        if (U16(img, opt) != 0x10B) { P("Only x86 (PE32) is supported by this patcher."); return 1; }
+        uint imageBase = U32(img, opt + 28);
+        int nsec = U16(img, pe + 6);
+        int optSize = U16(img, pe + 20);
+        uint relRva = U32(img, opt + 96 + 5 * 8);
+        uint relSize = U32(img, opt + 96 + 5 * 8 + 4);
+
+        var secs = new List<Sec>();
+        int sh = opt + optSize;
+        for (int i = 0; i < nsec; i++)
+        {
+            int o = sh + i * 40;
+            var s = new Sec();
+            s.Name = Encoding.ASCII.GetString(img, o, 8).TrimEnd('\0');
+            s.VSize = U32(img, o + 8); s.VA = U32(img, o + 12);
+            s.RawSize = U32(img, o + 16); s.Raw = U32(img, o + 20);
+            s.Chr = U32(img, o + 36);
+            secs.Add(s);
+        }
+
+        byte[] needle = Encoding.ASCII.GetBytes(name + "\0");
+        var targets = new HashSet<uint>();
+        foreach (var s in secs)
+        {
+            if ((s.Chr & 0x20000000) != 0) continue;
+            long a = s.Raw, b = (long)s.Raw + s.RawSize - needle.Length;
+            for (long i = a; i <= b; i++)
+            {
+                if (img[i] != needle[0]) continue;
+                bool ok = true;
+                for (int k = 1; k < needle.Length; k++) if (img[i + k] != needle[k]) { ok = false; break; }
+                if (ok) targets.Add(s.VA + (uint)(i - s.Raw));
+            }
+        }
+        P("String \"" + name + "\": " + targets.Count + " location(s) in data");
+
+        var refs = new List<uint>();
+        long relOff = relRva != 0 ? RvaToOff(secs, relRva) : -1;
+        if (relOff >= 0 && relSize > 0)
+        {
+            long p = relOff, endp = relOff + relSize;
+            while (p + 8 <= endp)
+            {
+                uint page = U32(img, p); uint bsz = U32(img, p + 4);
+                if (bsz < 8) break;
+                for (long q = p + 8; q + 2 <= p + bsz; q += 2)
+                {
+                    ushort e = U16(img, q);
+                    if ((e >> 12) != 3) continue;
+                    uint rva = page + (uint)(e & 0xFFF);
+                    long fo = RvaToOff(secs, rva);
+                    if (fo < 0 || fo + 4 > img.Length) continue;
+                    uint val = U32(img, fo);
+                    if (val >= imageBase && targets.Contains(val - imageBase))
+                    {
+                        Sec sc = SecOfRva(secs, rva);
+                        if (sc != null && (sc.Chr & 0x20000000) != 0) refs.Add(rva);
+                    }
+                }
+                p += bsz;
+            }
+        }
+        if (refs.Count == 0)
+        {
+            foreach (var s in secs)
+            {
+                if ((s.Chr & 0x20000000) == 0) continue;
+                for (long i = s.Raw; i + 4 <= (long)s.Raw + s.RawSize; i++)
+                {
+                    uint val = U32(img, i);
+                    if (val >= imageBase && targets.Contains(val - imageBase)) refs.Add(s.VA + (uint)(i - s.Raw));
+                }
+            }
+        }
+
+        byte len = (byte)name.Length;
+        var hits = new List<long>();
+        foreach (uint rva in refs)
+        {
+            long off = RvaToOff(secs, rva);
+            if (off < 8 || off + 5 > img.Length) continue;
+            bool sig = img[off - 1] == 0x68 && img[off - 3] == 0x6A && img[off - 2] == len
+                       && img[off - 5] == 0x6A && (img[off - 4] == 0x00 || img[off - 4] == 0x01)
+                       && img[off + 4] == 0xE8;
+            P("ref at RVA 0x" + rva.ToString("X") + " (file off 0x" + off.ToString("X") + ")");
+            if (!sig) { P("  [!] signature mismatch (different build?). Bytes: " + Hex(img, off - 8, 20)); continue; }
+            P("  [+] push imm8 at RVA 0x" + (rva - 4).ToString("X") + " (file off 0x" + (off - 4).ToString("X") + "), current = " + img[off - 4].ToString("X2"));
+            P("      context: " + Hex(img, off - 8, 20));
+            hits.Add(off - 4);
+        }
+
+        if (hits.Count == 0) { P("No patch location found."); return 2; }
+        if (hits.Count > 1) { P("Ambiguous (" + hits.Count + " locations), not patched."); return 2; }
+
+        long vo = hits[0];
+        byte want = (byte)(restore ? 0x01 : 0x00);
+        if (img[vo] == want) { P("Already in the wanted state (" + want.ToString("X2") + ")."); return 0; }
+        P("      " + img[vo].ToString("X2") + " -> " + want.ToString("X2") + (restore ? "   (restore original)" : "   (isAdblockFeatureEnabled = false)"));
+        if (!apply) { P(""); P("Dry run: nothing changed."); return 0; }
+
+        if (Backup)
+        {
+            string bak = path + ".bak";
+            if (!File.Exists(bak)) { File.Copy(path, bak); P("Created " + bak); }
+        }
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
+        {
+            fs.Seek(vo, SeekOrigin.Begin);
+            fs.WriteByte(want);
+        }
+        P("PATCHED: " + (restore ? "restored original" : name + " -> false"));
+        return 0;
+    }
+}
+
+'@
+
+# Hide the Adblock section in Settings (coccoc://settings): sets loadTimeData "isAdblockFeatureEnabled" = false.
+# The Settings JS guards every use of routes.ADBLOCK with this flag, so the menu item, route and page are not created.
+# x64: rewrites 15 bytes so the value is 0 while the variant type tag stays "bool" (changing the tag too makes Settings go blank).
+# x86: changes `push 1` to `push 0` in the AddBoolean call.
+function Disable-AdblockUi {
+    param([string]$Path, [string]$Name = "isAdblockFeatureEnabled")
+
+    if (Test-PeIsX86 -Path $Path) {
+        # x86 target: pure file patching (push 1 -> push 0), PowerShell bitness does not matter
+        if (-not ([System.Management.Automation.PSTypeName]'AdblockUiPatcherX86').Type) {
+            Add-Type -TypeDefinition $script:AdblockUiPatcherX86Code -Language CSharp
+        }
+        [AdblockUiPatcherX86]::Quiet = $true
+        [AdblockUiPatcherX86]::Backup = $false
+        [void][AdblockUiPatcherX86]::Buffer.Clear()
+        $rc = [AdblockUiPatcherX86]::Run($Path, $Name, $true, $false)
+        $details = [AdblockUiPatcherX86]::Buffer.ToString()
+    } else {
+        if (-not [Environment]::Is64BitProcess) { Write-Host "  Skipped Adblock settings UI patch: 64-bit PowerShell is required." -ForegroundColor Yellow; return }
+        if (-not ([System.Management.Automation.PSTypeName]'AdblockUiPatcher').Type) {
+            Add-Type -TypeDefinition $script:AdblockUiPatcherCode -Language CSharp
+        }
+        [AdblockUiPatcher]::Quiet = $true
+        [void][AdblockUiPatcher]::Buffer.Clear()
+        $rc = [AdblockUiPatcher]::Run($Path, $Name, $true, $false)
+        $details = [AdblockUiPatcher]::Buffer.ToString()
+    }
+    if ($rc -eq 0) {
+        Write-Host "  Patched: Adblock settings UI (hidden)" -ForegroundColor DarkGray
+    } else {
+        Write-Host "  Warning: Adblock settings UI patch skipped (exit $rc). Details:" -ForegroundColor Yellow
+        Write-Host $details -ForegroundColor DarkGray
+    }
+}
+
 Write-Host "Patching browser.dll..." -ForegroundColor Cyan
 Get-ChildItem $installDir -Filter "browser.dll" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
     $dllPath = $_.FullName
@@ -872,6 +1213,7 @@ Get-ChildItem $installDir -Filter "browser.dll" -Recurse -ErrorAction SilentlyCo
         $patchedFeatures = Set-FeatureDefaults -Path $dllPath -Disable @("OutdatedBuildDetector") -Hide @("CocCocAskAi", "OutdatedBuildDetector")
         if ($patchedFeatures) { Write-Host "  Patched features: $($patchedFeatures -join ', ')" -ForegroundColor DarkGray }
         Disable-PaidIcons -Path $dllPath
+        Disable-AdblockUi -Path $dllPath
     } catch {
         Write-Host "Warning: patch failed for ${dllPath}: $($_.Exception.Message)" -ForegroundColor Yellow
     }
