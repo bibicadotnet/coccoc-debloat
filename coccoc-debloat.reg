@@ -46,7 +46,6 @@ Windows Registry Editor Version 5.00
 "AdvancedProtectionAllowed"=dword:00000000
 "SafeSitesFilterBehavior"=dword:00000000
 "IntensiveWakeUpThrottlingEnabled"=dword:00000000
-"NTPMiddleSlotAnnouncementVisible"=dword:00000000
 "AutomatedPasswordChangeSettings"=dword:00000000
 "BoundSessionCredentialsEnabled"=dword:00000000
 "BasicAuthOverHttpEnabled"=dword:00000000
@@ -96,8 +95,6 @@ Windows Registry Editor Version 5.00
 "SearchSuggestEnabled"=dword:00000001
 
 ; Tắt "Autofill và liên quan đến mật khẩu"
-"AutofillAddressEnabled"=dword:00000000
-"AutofillCreditCardEnabled"=dword:00000000
 "PasswordManagerEnabled"=dword:00000000
 
 ; Tắt "Allow sites to check if you have payment methods saved"
@@ -108,9 +105,6 @@ Windows Registry Editor Version 5.00
 
 ; Tắt Spell check / Kiểm tra chính tả
 "SpellcheckEnabled"=dword:00000000
-
-; Tắt Help improve security on the web for everyone
-"SafeBrowsingExtendedReportingEnabled"=dword:00000000
 
 ; Hiển thị đầy đủ URL trên thanh địa chỉ
 "ShowFullUrlsInAddressBar"=dword:00000001
