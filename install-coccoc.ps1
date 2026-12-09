@@ -932,22 +932,329 @@ if ($browserExe) {
 }
 
 # ====================================================================
-# uBOL soft defaults (user can change everything afterwards).
-# Writes uBOL's storage.local (LevelDB) straight into the profile before the
-# browser's first launch: rulesets (incl. vie-1 + coc-coc-savior), show blocked
-# count, strict block, popup block, Complete mode. No policy, nothing locked.
-# Only if the folder does not exist yet, so re-running (update) never
-# overwrites the user's own settings.
+# uBOL soft defaults (user can change everything afterwards). No policy, nothing locked.
+#
+# First install (no uBOL storage yet): the whole storage.local (LevelDB) is built from
+#   $ubolDesiredJson below, written into the profile before the browser's first launch.
+#   It uses the same format as uBOL's "Backup to file" ("version" is ignored):
+#     "+id" = ruleset enabled, "-id" = a default ruleset turned off, plus developerMode and filteringModes.
+#   To change the install config, only replace that JSON.
+#   List URLs ("+https://...") only get a bare entry; uBOL downloads and compiles them itself when the browser starts.
+# Later runs (update): read the existing storage offline and touch ONLY one thing:
+#   every "+https://..." list in the JSON must exist and be enabled (added/enabled if not). Everything else is kept as the user set it.
 # ====================================================================
-$ubolStorageDir = "$env:LOCALAPPDATA\CocCoc\Browser\User Data\Default\Local Extension Settings\$ubolId"
-if (-not (Test-Path $ubolStorageDir) -and -not (Get-Process browser -ErrorAction SilentlyContinue)) {
+$ubolDesiredJson = @'
+{
+  "version": "2026.1204.2038",
+  "developerMode": true,
+  "rulesets": [
+    "+annoyances-ai",
+    "+vie-1",
+    "+https://filters.bibica.net/coc-coc-savior.txt",
+    "-ublock-badware",
+    "-urlhaus-full"
+  ],
+  "filteringModes": {
+    "none": [],
+    "basic": [],
+    "optimal": [],
+    "complete": [
+      "all-urls"
+    ]
+  }
+}
+'@
+# Constants that uBOL's Backup JSON does not contain.
+$ubolDefaultRulesetIds = @('ublock-filters', 'easylist', 'easyprivacy', 'pgl', 'ublock-badware', 'urlhaus-full')
+$ubolManifestB64 = 'cEXVcSQAAQEabGV2ZWxkYi5CeXRld2lzZUNvbXBhcmF0b3ICAwkAAwQECg=='
+
+$script:UbolLevelDbCode = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+public static class UbolLevelDb
+{
+    const int Block = 32768;
+    static readonly uint[] T = MakeTable();
+
+    static uint[] MakeTable()
+    {
+        uint[] t = new uint[256];
+        for (uint i = 0; i < 256; i++)
+        {
+            uint c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? (c >> 1) ^ 0x82F63B78u : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }
+
+    // CRC32C over (type byte + payload), then LevelDB's "mask"
+    static uint MaskedCrc(byte type, byte[] b, int off, int len)
+    {
+        uint c = 0xFFFFFFFFu;
+        c = T[(c ^ type) & 0xFF] ^ (c >> 8);
+        for (int i = 0; i < len; i++) c = T[(c ^ b[off + i]) & 0xFF] ^ (c >> 8);
+        c ^= 0xFFFFFFFFu;
+        return unchecked(((c >> 15) | (c << 17)) + 0xA282EAD8u);
+    }
+
+    static int ReadVarint(byte[] b, ref int p)
+    {
+        int r = 0, s = 0;
+        while (true)
+        {
+            byte x = b[p++];
+            r |= (x & 0x7F) << s;
+            s += 7;
+            if ((x & 0x80) == 0) return r;
+        }
+    }
+
+    static void WriteVarint(MemoryStream o, int n)
+    {
+        while (n >= 0x80) { o.WriteByte((byte)((n & 0x7F) | 0x80)); n >>= 7; }
+        o.WriteByte((byte)n);
+    }
+
+    static void ApplyBatch(byte[] rec, Dictionary<string, string> kv)
+    {
+        int count = BitConverter.ToInt32(rec, 8);
+        int q = 12;
+        for (int i = 0; i < count; i++)
+        {
+            byte op = rec[q++];
+            int kl = ReadVarint(rec, ref q);
+            string k = Encoding.UTF8.GetString(rec, q, kl); q += kl;
+            if (op == 1)
+            {
+                int vl = ReadVarint(rec, ref q);
+                kv[k] = Encoding.UTF8.GetString(rec, q, vl); q += vl;
+            }
+            else kv.Remove(k);
+        }
+    }
+
+    // Replays one .log file into kv (later calls override earlier ones). Throws on CRC mismatch.
+    public static void ReadLog(byte[] data, Dictionary<string, string> kv)
+    {
+        int p = 0;
+        MemoryStream asm = new MemoryStream();
+        while (true)
+        {
+            int left = Block - (p % Block);
+            if (left < 7) { p += left; continue; }
+            if (p + 7 > data.Length) break;
+            uint crc = BitConverter.ToUInt32(data, p);
+            int len = data[p + 4] | (data[p + 5] << 8);
+            byte ty = data[p + 6];
+            if (ty == 0 && len == 0) { p += left; continue; }
+            if (p + 7 + len > data.Length) break;
+            if (MaskedCrc(ty, data, p + 7, len) != crc) throw new InvalidDataException("LevelDB log CRC mismatch at offset " + p);
+            if (ty == 1 || ty == 2) asm.SetLength(0);
+            asm.Write(data, p + 7, len);
+            p += 7 + len;
+            if (ty == 1 || ty == 4) { ApplyBatch(asm.ToArray(), kv); asm.SetLength(0); }
+        }
+    }
+
+    static void Emit(MemoryStream o, byte[] rec)
+    {
+        int pos = 0;
+        bool first = true;
+        while (true)
+        {
+            int left = Block - (int)(o.Length % Block);
+            if (left < 7) { o.Write(new byte[left], 0, left); left = Block; }
+            int frag = Math.Min(left - 7, rec.Length - pos);
+            bool last = (pos + frag == rec.Length);
+            byte ty = (byte)((first && last) ? 1 : first ? 2 : last ? 4 : 3);
+            uint crc = MaskedCrc(ty, rec, pos, frag);
+            o.Write(BitConverter.GetBytes(crc), 0, 4);
+            o.WriteByte((byte)(frag & 0xFF));
+            o.WriteByte((byte)(frag >> 8));
+            o.WriteByte(ty);
+            o.Write(rec, pos, frag);
+            pos += frag;
+            first = false;
+            if (last) break;
+        }
+    }
+
+    // One WriteBatch (one key) per record, sequence numbers 1..N.
+    public static byte[] BuildLog(Dictionary<string, string> kv)
+    {
+        MemoryStream o = new MemoryStream();
+        long seq = 1;
+        foreach (KeyValuePair<string, string> e in kv)
+        {
+            byte[] kb = Encoding.UTF8.GetBytes(e.Key);
+            byte[] vb = Encoding.UTF8.GetBytes(e.Value);
+            MemoryStream r = new MemoryStream();
+            r.Write(BitConverter.GetBytes(seq), 0, 8);
+            r.Write(BitConverter.GetBytes(1), 0, 4);
+            r.WriteByte(1);
+            WriteVarint(r, kb.Length); r.Write(kb, 0, kb.Length);
+            WriteVarint(r, vb.Length); r.Write(vb, 0, vb.Length);
+            Emit(o, r.ToArray());
+            seq++;
+        }
+        return o.ToArray();
+    }
+}
+'@
+
+function ConvertFrom-JsonArray {
+    # Windows PowerShell 5.1 returns a JSON array as ONE object; assigning first and then piping always enumerates it
+    param([string]$Json)
+    $r = ConvertFrom-Json -InputObject $Json
+    @($r | ForEach-Object { $_ })
+}
+
+function ConvertTo-JsonStringArray {
+    param($Items)
+    '[' + ((@($Items) | ForEach-Object { ConvertTo-Json -InputObject ([string]$_) -Compress }) -join ',') + ']'
+}
+
+function New-UbolImportedEntry {
+    param([string]$Id)
+    # updated = 0 makes the list look stale, so uBOL fetches and compiles it on startup
+    [ordered]@{
+        enabled = $true; expires = 7
+        filters = [ordered]@{ accepted = 0; rejected = 0; total = 0 }
+        group = 'imported'; homeURL = $Id; id = $Id; name = $Id
+        rules = [ordered]@{ plain = 0; regex = 0; total = 0 }
+        time = [ordered]@{ added = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); updated = 0 }
+    }
+}
+
+function Save-UbolDb {
+    param([string]$Dir, $State, [string]$ManifestB64)
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    # MANIFEST-000001 names log 000003
+    [IO.File]::WriteAllBytes("$Dir\000003.log", [UbolLevelDb]::BuildLog($State))
+    [IO.File]::WriteAllBytes("$Dir\MANIFEST-000001", [Convert]::FromBase64String($ManifestB64))
+    [IO.File]::WriteAllBytes("$Dir\CURRENT", [Text.Encoding]::ASCII.GetBytes("MANIFEST-000001`n"))
+}
+
+function Sync-UbolConfig {
+    param([string]$Dir, [string]$DesiredJson, [string[]]$DefaultIds, [string]$ManifestB64)
+
+    if (-not ([System.Management.Automation.PSTypeName]'UbolLevelDb').Type) {
+        Add-Type -TypeDefinition $script:UbolLevelDbCode -Language CSharp
+    }
+    $desired = $DesiredJson | ConvertFrom-Json
+    $hasData = (Test-Path $Dir) -and @(Get-ChildItem $Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.log', '.ldb' }).Count -gt 0
+
+    # ---------- first install: build everything from the JSON ----------
+    if (-not $hasData) {
+        $state = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+
+        $default = @($DefaultIds)
+        $plus  = @($desired.rulesets | Where-Object { $_ -like '+*' } | ForEach-Object { $_.Substring(1) })
+        $minus = @($desired.rulesets | Where-Object { $_ -like '-*' } | ForEach-Object { $_.Substring(1) })
+        $enabled = @($default | Where-Object { $_ -notin $minus }) + @($plus | Where-Object { $_ -notin $default -and $_ -notin $minus })
+
+        # imported lists ("+http...") get a bare entry; uBOL downloads/compiles them at startup
+        $imported = @()
+        foreach ($id in @($enabled | Where-Object { $_ -match '^https?://' })) { $imported += New-UbolImportedEntry $id }
+        if ($imported.Count -gt 0) { $state['rulesets.imported'] = (ConvertTo-Json -InputObject @($imported) -Depth 10 -Compress) }
+
+        $cfg = [ordered]@{
+            autoReload              = $true
+            developerMode           = [bool]$desired.developerMode
+            enabledRulesets         = [string[]]$enabled
+            hasBroadHostPermissions = $true
+            popupBlockMode          = $true
+            showBlockedCount        = $true
+            strictBlockMode         = $true
+            userScripts             = $false
+            version                 = [string]$desired.version
+        }
+        $state['rulesetConfig'] = ($cfg | ConvertTo-Json -Depth 5 -Compress)
+
+        $parts = @()
+        foreach ($m in 'basic', 'complete', 'none', 'optimal') {
+            $w = @(); if ($null -ne $desired.filteringModes.$m) { $w = @($desired.filteringModes.$m) }
+            $parts += ('"{0}":{1}' -f $m, (ConvertTo-JsonStringArray $w))
+        }
+        $state['filteringModeDetails']         = '{' + ($parts -join ',') + '}'
+        $state['defaultRulesetIds']            = ConvertTo-JsonStringArray $DefaultIds
+        $state['importedFilters.dnrRules']     = '[]'
+        $state['userDnrRuleCount']             = '0'
+        $state['importedFilters.userScripts']  = '{"ISOLATED":[],"MAIN":[]}'
+        $state['sandboxFilters.userScripts']   = '{"ISOLATED":[],"MAIN":[]}'
+        $state['permissions.hostnames']        = '["all-urls"]'
+
+        Save-UbolDb -Dir $Dir -State $state -ManifestB64 $ManifestB64
+        Write-Host "  uBOL: config written (rulesets: $($enabled -join ', '))." -ForegroundColor DarkGray
+        return
+    }
+
+    # ---------- later runs: only make sure the "+https://..." lists exist and are enabled ----------
+    if (Get-ChildItem $Dir -Filter '*.ldb' -File -ErrorAction SilentlyContinue) {
+        Write-Host "  uBOL storage was already compacted (*.ldb found); sync skipped, existing settings kept." -ForegroundColor Yellow
+        return
+    }
+    $state = New-Object 'System.Collections.Generic.Dictionary[string,string]'
     try {
-        New-Item -ItemType Directory -Path $ubolStorageDir -Force | Out-Null
-        [IO.File]::WriteAllBytes("$ubolStorageDir\000003.log", [Convert]::FromBase64String('yQ2/QwgJAQEAAAAAAAAACgAAAAERZGVmYXVsdFJ1bGVzZXRJZHNRWyJ1YmxvY2stZmlsdGVycyIsImVhc3lsaXN0IiwiZWFzeXByaXZhY3kiLCJwZ2wiLCJ1YmxvY2stYmFkd2FyZSIsInVybGhhdXMtZnVsbCJdARRmaWx0ZXJpbmdNb2RlRGV0YWlsczt7ImJhc2ljIjpbXSwiY29tcGxldGUiOlsiYWxsLXVybHMiXSwibm9uZSI6W10sIm9wdGltYWwiOltdfQEYaW1wb3J0ZWRGaWx0ZXJzLmRuclJ1bGVzowRbeyJhY3Rpb24iOnsidHlwZSI6ImJsb2NrIn0sImNvbmRpdGlvbiI6eyJyZXF1ZXN0RG9tYWlucyI6WyJhZmRrLmNvY2NvYy5jb20iLCJhZmwuY29jY29jLmNvbSIsImJyb3dzZXItaW1hZ2VzLmNvY2NvYy5jb20iLCJjZG4tcWMuY29jY29jLmNvbSIsImNkbi5jb2Njb2MuY29tIiwiY29jY29jLnRlbGVtZXRyeS5leWVvLmNvbSIsIm1ldHJpY3MuY29jY29jLmNvbSIsIm5ldy10YWIuY29jY29jLmNvbSIsInFjLXN0YXRpYy5jb2Njb2MuY29tIiwicWMuY29jY29jLmNvbSIsInFjY29jY29jbWVkaWEudm4iLCJzYWZlLmNvY2NvYy5jb20iLCJ1cGRhdGUuY29jY29jLmNvbSIsInZpZGVvLmNvbWVkaWEuY29jY29jLmNvbSJdfSwicHJpb3JpdHkiOjEwfSx7ImFjdGlvbiI6eyJ0eXBlIjoiYmxvY2sifSwiY29uZGl0aW9uIjp7InVybEZpbHRlciI6Inx8Y29jY29jLmNvbS9sb2deIn0sInByaW9yaXR5IjoxMH0seyJhY3Rpb24iOnsidHlwZSI6ImJsb2NrIn0sImNvbmRpdGlvbiI6eyJ1cmxGaWx0ZXIiOiJ8fGNvY2NvYy5jb20vd2ViaHBeIn0sInByaW9yaXR5IjoxMH1dARtpbXBvcnRlZEZpbHRlcnMudXNlclNjcmlwdHMZeyJJU09MQVRFRCI6W10sIk1BSU4iOltdfQEVcGVybWlzc2lvbnMuaG9zdG5hbWVzDFsiYWxsLXVybHMiXQENcnVsZXNldENvbmZpZ7gCeyJhdXRvUmVsb2FkIjp0cnVlLCJkZXZlbG9wZXJNb2RlIjpmYWxzZSwiZW5hYmxlZFJ1bGVzZXRzIjpbInVibG9jay1maWx0ZXJzIiwiZWFzeWxpc3QiLCJlYXN5cHJpdmFjeSIsInBnbCIsInZpZS0xIiwiaHR0cHM6Ly9maWx0ZXJzLmJpYmljYS5uZXQvY29jLWNvYy1zYXZpb3IudHh0Il0sImhhc0Jyb2FkSG9zdFBlcm1pc3Npb25zIjp0cnVlLCJwb3B1cEJsb2NrTW9kZSI6dHJ1ZSwic2hvd0Jsb2NrZWRDb3VudCI6dHJ1ZSwic3RyaWN0QmxvY2tNb2RlIjp0cnVlLCJ1c2VyU2NyaXB0cyI6ZmFsc2UsInZlcnNpb24iOiIyMDI2LjEyMDQuMjAzOCJ9ARFydWxlc2V0cy5pbXBvcnRlZP8CW3siZW5hYmxlZCI6dHJ1ZSwiZXhwaXJlcyI6NywiZmlsdGVycyI6eyJhY2NlcHRlZCI6MTksInJlamVjdGVkIjowLCJ0b3RhbCI6MTl9LCJncm91cCI6ImltcG9ydGVkIiwiaG9tZVVSTCI6Imh0dHBzOi8vcmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbS9iaWJpY2Fkb3RuZXQvdWJsb2NrLWZpbHRlcnMvbWFpbi9jb2MtY29jLXNhdmlvci50eHQiLCJpZCI6Imh0dHBzOi8vZmlsdGVycy5iaWJpY2EubmV0L2NvYy1jb2Mtc2F2aW9yLnR4dCIsIm5hbWUiOiJD4buRYyBD4buRYyBTYXZpb3IgcG9wdXAvYWRzIiwicnVsZXMiOnsicGxhaW4iOjMsInJlZ2V4IjowLCJ0b3RhbCI6M30sInRpbWUiOnsiYWRkZWQiOjE3OTY3OTE3MzQ3MDIsInVwZGF0ZWQiOjE3OTY3OTE3MzUzNjd9fV0BSHJ1bGVzZXRzLmltcG9ydGVkLmNvbXBpbGVkLmh0dHBzOi8vZmlsdGVycy5iaWJpY2EubmV0L2NvYy1jb2Mtc2F2aW9yLnR4dLgEIlMxNEVEQVRBL2x6NF8xIDwoJypzaXplLGktICcqZGF0YUYmIHYqIER2KiAsdiogMSgxLCAufkJtM1p3bTw4Kl1RbjM+WUB7MD9ofkJEMnZHRD1rKEhARjIoSCwyOnM7PUF7T198MGVQcW1BZG5mR0JjZkg5bUZCR2pDdEdmR0JCYiowMFg+e0ZCbH5OSjNXdFBHRWtVOnVEeSdILDJITE9GQkZPO3cye2VqKz10TXo+Rjw9bG4xfm1ebUFSWW51RDJQamwxMj1ER0JNVkBCRDVSTygxMkdudURSU1UoJjZVWXpFQ0FvR0JJVEAxRWxVOnVEWW80fDAzRWktQjlXPDRFciQmb0EsdjZdRG5SUV9Cc0pVR2w+LSgmRk1ZXkdCSERaW0QkP3o+RjFtPlE1OW1PZTJHZWdiJ0xHYmlBWnFJKSZ6Z2IuJiRHXUJEbHtXV0YwZn5AQicrZlFDNjBAVSpfSUluQShtaG41bX5DZjJ7Y3lxOG8rWmJFakJ1WEYnazJRQ1Z9N15Hdzg0YkU5aS1wJnJoKVtEK0o2PEF1UmooMTtaU19CZGYoR0NeX2YuQkdfcycmKCZHUkNKNmI+JixxajBWVjw3PyZeKWpHRThSPydGP31idDE2MnNKQ1Jbc0cmQkt4akYwXjxvaCdnb0s1QjJoLSZmaTA1RU13SW89Pk1lfDV8VmVIRzssR01FRUt1OCR2eEpORStrPmBCJFI3MUV6e1dXRic1JENCUll+QkR6a2IpIgEac2FuZGJveEZpbHRlcnMudXNlclNjcmlwdHMZeyJJU09MQVRFRCI6W10sIk1BSU4iOltdfQEQdXNlckRuclJ1bGVDb3VudAEz'))
-        [IO.File]::WriteAllBytes("$ubolStorageDir\MANIFEST-000001", [Convert]::FromBase64String('cEXVcSQAAQEabGV2ZWxkYi5CeXRld2lzZUNvbXBhcmF0b3ICAwkAAwQECg=='))
-        [IO.File]::WriteAllBytes("$ubolStorageDir\CURRENT", [Text.Encoding]::ASCII.GetBytes("MANIFEST-000001`n"))
+        foreach ($l in @(Get-ChildItem $Dir -Filter '*.log' -File | Sort-Object Name)) {
+            [UbolLevelDb]::ReadLog([IO.File]::ReadAllBytes($l.FullName), $state)
+        }
     } catch {
-        Remove-Item $ubolStorageDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "  Cannot read uBOL storage ($($_.Exception.Message)); left untouched." -ForegroundColor Yellow
+        return
+    }
+
+    $changes = New-Object System.Collections.ArrayList
+    $imported = @()
+    if ($state.ContainsKey('rulesets.imported')) { $imported = ConvertFrom-JsonArray $state['rulesets.imported'] }
+    $cfg = $null
+    if ($state.ContainsKey('rulesetConfig')) { $cfg = $state['rulesetConfig'] | ConvertFrom-Json }
+
+    # every "+https://..." list in the JSON must exist and be enabled
+    foreach ($id in @($desired.rulesets | Where-Object { $_ -like '+http*' } | ForEach-Object { $_.Substring(1) })) {
+        $entry = @($imported | Where-Object { $_.id -eq $id })
+        $msg = $null
+        if ($entry.Count -eq 0) {
+            $imported = @($imported) + (New-UbolImportedEntry $id)
+            $msg = "+ add and enable $id"
+        } elseif (-not $entry[0].enabled) {
+            $entry[0].enabled = $true
+            $msg = "+ enable $id"
+        }
+        if ($null -ne $cfg -and $id -notin @($cfg.enabledRulesets)) {
+            $cfg.enabledRulesets = [string[]](@($cfg.enabledRulesets) + $id)
+            if ($null -eq $msg) { $msg = "+ enable $id" }
+        }
+        if ($null -ne $msg) { [void]$changes.Add($msg) }
+    }
+
+    if ($changes.Count -eq 0) {
+        Write-Host "  uBOL: nothing to change." -ForegroundColor DarkGray
+        return
+    }
+    $state['rulesets.imported'] = (ConvertTo-Json -InputObject @($imported) -Depth 10 -Compress)
+    if ($null -ne $cfg) { $state['rulesetConfig'] = ($cfg | ConvertTo-Json -Depth 10 -Compress) }
+    foreach ($c in $changes) { Write-Host "  $c" -ForegroundColor DarkGray }
+
+    $bak = "$Dir.coccoc-install.bak"
+    Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue
+    Copy-Item $Dir $bak -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem $Dir -Force | Remove-Item -Recurse -Force -ErrorAction Stop
+    Save-UbolDb -Dir $Dir -State $state -ManifestB64 $ManifestB64
+}
+
+$ubolStorageDir = "$env:LOCALAPPDATA\CocCoc\Browser\User Data\Default\Local Extension Settings\$ubolId"
+Write-Host "Syncing uBlock Origin Lite config..." -ForegroundColor Cyan
+if (-not (Get-Process browser -ErrorAction SilentlyContinue)) {
+    try {
+        Sync-UbolConfig -Dir $ubolStorageDir -DesiredJson $ubolDesiredJson `
+            -DefaultIds $ubolDefaultRulesetIds -ManifestB64 $ubolManifestB64
+    } catch {
+        Write-Host "  Warning: uBOL sync failed: $($_.Exception.Message)" -ForegroundColor Yellow
     }
 }
 
