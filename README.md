@@ -10,7 +10,8 @@ Mục tiêu: làm sạch các thành phần không cần thiết, tối ưu hi�
 |----------|------------|
 | Tiện ích mặc định (Từ Điển, Rủng Rỉnh...) | Đã gỡ bỏ |
 | Trợ lý AI tích hợp (`CocCocAskAi`) | Đã ẩn / vô hiệu hóa |
-| Quảng cáo Sidebar (`Sidebar Ad Icons`) | Đã vô hiệu hóa |
+| Quảng cáo Sidebar (`Sidebar Ad Icons`) | Đã tắt |
+| Cốc Cốc built-in adblock | Đã tắt |
 | Side Panel & Split View | Đã tắt |
 | **Passwords Manager** | Đã tắt |
 | Extension Tab mới (New Tab) | Thay thế bằng trang trắng sạch không quảng cáo |
