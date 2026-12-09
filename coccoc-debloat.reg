@@ -192,15 +192,6 @@ Windows Registry Editor Version 5.00
 "jaadjnlkjnhohljficgoddcjmndjfdmi"="{\"installation_mode\":\"force_installed\",\"update_url\":\"https://clients2.google.com/service/update2/crx\"}"
 "ddkjiahejlhfcafbddmgiahcphecmpfh"="{\"installation_mode\":\"force_installed\",\"update_url\":\"https://clients2.google.com/service/update2/crx\",\"toolbar_pin\":\"force_pinned\"}"
 
-[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\CocCoc\3rdparty\extensions\ddkjiahejlhfcafbddmgiahcphecmpfh\policy]
-"defaultFiltering"="complete"
-"showBlockedCount"=dword:00000001
-"strictBlockMode"=dword:00000001
-"disableFirstRunPage"=dword:00000001
-"noFiltering"="[]"
-"disabledFeatures"="[]"
-"rulesets"="[\"+vie-1\"]"
-
 ; KHÔNG DÙNG (ghi chú)
 ; "SavingBrowserHistoryDisabled"=dword:00000001
 ; "HistorySearchSettings"=dword:00000002
